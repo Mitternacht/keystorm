@@ -59,18 +59,18 @@ enum DictationCaptureFailure: Equatable, Sendable {
 
     var message: String {
         switch self {
-        case .accessibilityPermission: "Accessibility access is off. Record locally, then copy the result."
-        case .noExternalApplication: "Select a text field in another app to capture an insertion destination."
-        case .excludedApplication: "Dictation is excluded in this app."
-        case .copyOnlyApplication: "Record locally, then copy the result and paste it manually into this app."
-        case .unsupportedApplication: "Automatic insertion is off for this app. Turn on Paste into other apps in Settings, or copy the result."
+        case .accessibilityPermission: "Accessibility access is off. You can copy your text when you finish."
+        case .noExternalApplication: "Keystorm will save your transcript. To paste into another app, start dictation in a text field there."
+        case .excludedApplication: "Dictation is blocked in this app."
+        case .copyOnlyApplication: "Keystorm can’t paste into this app. You can copy your text when you finish."
+        case .unsupportedApplication: "Turn on Paste into other apps in Settings for your next recording. You can copy this one when you finish."
         case .secureField: "Dictation is unavailable in a protected text field."
-        case .unsupportedField: "This field does not support safe selected-text insertion. The result will be available to copy."
-        case .unavailableField: "The text field could not be read safely. The result will be available to copy."
-        case .targetChanged: "The destination changed while it was being captured. The result will be available to copy."
-        case .secureInput: "Secure keyboard entry is on, as it is in password fields, so dictation is unavailable here."
-        case .excludedWebsite: "Dictation is excluded on this website."
-        case .unverifiedWebsite: "This page's address couldn't be checked against your blocked websites. The result will be available to copy."
+        case .unsupportedField: "Keystorm can’t type in this field. You can copy your text when you finish."
+        case .unavailableField: "Keystorm couldn’t verify this field. You can copy your text when you finish."
+        case .targetChanged: "The active field changed. You can copy your text when you finish."
+        case .secureInput: "Secure keyboard entry is on. Dictation is unavailable here."
+        case .excludedWebsite: "Dictation is blocked on this website."
+        case .unverifiedWebsite: "Keystorm couldn’t check this page against your blocked sites. You can copy your text when you finish."
         }
     }
 }

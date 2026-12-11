@@ -180,7 +180,7 @@ struct DictationCoordinatorTests {
         #expect(rig.coordinator.state == .ready)
         #expect(rig.coordinator.resultText == rig.backend.completedRevision.text)
         #expect(rig.coordinator.message == CoordinatorFailure.persistence.localizedDescription +
-            " Copied to the clipboard. Paste it where you want it.")
+            " Copied. Press ⌘V to paste.")
         #expect(rig.pasteboard.string(forType: .string) == rig.backend.completedRevision.text)
         #expect(rig.adapter.writeCount == 0)
         rig.coordinator.finish()
@@ -472,6 +472,35 @@ struct DictationCoordinatorTests {
         #expect(rig.adapter.writeCount == 0)
     }
 
+    @Test("The bubble follows the captured app, pause, newly blocked apps and the copy setting")
+    func bubbleShowsOnlyTheCurrentRecordingDestination() async throws {
+        let rig = CoordinatorRig()
+        let flow = rig.coordinator
+        #expect(flow.recordingDestination == nil)
+        flow.toggle()
+        await flow.waitUntilSettled()
+        let app = try #require(flow.recordingDestination)
+        #expect(String(localized: app) == "Dictating to TextEdit")
+        flow.pauseResume()
+        await flow.waitUntilSettled()
+        #expect(flow.state == .paused)
+        #expect(flow.recordingDestination == nil)
+        flow.pauseResume()
+        await flow.waitUntilSettled()
+        #expect(flow.recordingDestination == app)
+        flow.preferences.blockApplication(bundleIdentifier: "com.apple.TextEdit", name: "TextEdit")
+        let clipboard = try #require(flow.recordingDestination)
+        #expect(String(localized: clipboard) == "Copies to clipboard")
+        flow.preferences.copyWhenNotInserted = false
+        let editor = try #require(flow.recordingDestination)
+        #expect(String(localized: editor) == "Saves in Keystorm")
+        flow.finish()
+        await flow.waitUntilSettled()
+        #expect(flow.recordingDestination == nil)
+        #expect(rig.adapter.writeCount == 0)
+        #expect(rig.pasteboard.string(forType: .string) == CoordinatorRig.clipboardSentinel)
+    }
+
     @Test("A destination refused at Start gets the finished text on the clipboard with a Copied receipt")
     func refusedDestinationCopiesResultOnFinish() async throws {
         let rig = CoordinatorRig()
@@ -479,6 +508,8 @@ struct DictationCoordinatorTests {
         rig.coordinator.toggle()
         await rig.coordinator.waitUntilSettled()
         #expect(rig.coordinator.destinationLabel == "Copy after recording")
+        let destination = try #require(rig.coordinator.recordingDestination)
+        #expect(String(localized: destination) == "Copies to clipboard")
         rig.coordinator.finish()
         await rig.coordinator.waitUntilSettled()
         #expect(rig.coordinator.state == .ready)
@@ -487,7 +518,7 @@ struct DictationCoordinatorTests {
         let receipt = try #require(rig.backend.metadata?.delivery)
         #expect(receipt.state == .copied)
         #expect(receipt.textRevisionID == rig.backend.completedRevision.id)
-        #expect(rig.coordinator.message == "Copied to the clipboard. Paste it where you want it.")
+        #expect(rig.coordinator.message == "Copied. Press ⌘V to paste.")
         #expect(!rig.coordinator.deliveredOnFinish)
     }
 
@@ -504,7 +535,7 @@ struct DictationCoordinatorTests {
         #expect(rig.coordinator.resultText == rig.backend.completedRevision.text)
         #expect(rig.pasteboard.string(forType: .string) == CoordinatorRig.clipboardSentinel)
         #expect(rig.backend.saved.allSatisfy { $0.delivery == nil })
-        #expect(rig.coordinator.message == "Saved locally. Review or edit the text, then copy it.")
+        #expect(rig.coordinator.message == "Your transcript is saved. You can edit or copy it here.")
     }
 
     @Test("Cancelling Finish never copies, even when transcription completes")

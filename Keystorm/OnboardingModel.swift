@@ -122,8 +122,8 @@ enum OnboardingRequirement: CaseIterable, Identifiable {
         case .speechModel: "Install the speech model"
         case .microphone: "Allow microphone access"
         case .textModel: "Install the text model for Clean, Email and Translate"
-        case .accessibility: "Turn on Accessibility to insert or paste results; until then, results are Copy-only"
-        case .dictationShortcut: "Assign a dictation shortcut, or start dictation from the menu bar icon"
+        case .accessibility: "Allow Accessibility to put text in other apps"
+        case .dictationShortcut: "Set a dictation shortcut or use the Keystorm menu"
         }
     }
 }
@@ -179,7 +179,9 @@ protocol OnboardingPermissionProviding: AnyObject {
 protocol OnboardingSettingsProviding: AnyObject {
     func onboardingShortcut(for action: ShortcutAction) -> String?
     func onboardingShortcutRegistration(for action: ShortcutAction) -> ShortcutRegistration?
+    var onboardingShortcutMode: DictationShortcutMode { get }
     var onboardingPastesIntoOtherApps: Bool { get }
+    var onboardingCopiesWhenNotInserted: Bool { get }
 }
 
 /// First-run setup state. Model, permission and shortcut status come from injected providers,
@@ -193,7 +195,7 @@ final class OnboardingModel {
     static let explainedShortcuts: [ShortcutAction] = [.toggleDictation, .pauseResumeDictation, .showWorkspace]
 
     var step: OnboardingStep = .models
-    /// What the person has dictated into the practice field. It is only ever shown, never stored.
+    /// The practice field accepts typed or pasted text. Its contents are never stored.
     var practiceText = ""
     private(set) var microphone: OnboardingMicrophoneStatus = .notDetermined
     private(set) var accessibilityTrusted = false
@@ -281,7 +283,7 @@ final class OnboardingModel {
         case .accessibility:
             return accessibilityTrusted ? .complete : .optional
         case .shortcuts:
-            return isSatisfied(.dictationShortcut) && shortcutProblem(for: .toggleDictation) == nil ? .complete : .optional
+            return dictationShortcut == nil ? .optional : .complete
         case .practice:
             return practiceText.contains(where: { !$0.isWhitespace }) ? .complete : .optional
         }
@@ -398,7 +400,22 @@ final class OnboardingModel {
         }
     }
 
-    var dictationShortcut: String? { settings.onboardingShortcut(for: .toggleDictation) }
+    var dictationShortcut: String? {
+        guard settings.onboardingShortcutRegistration(for: .toggleDictation) == .registered else { return nil }
+        return settings.onboardingShortcut(for: .toggleDictation)
+    }
+
+    var dictationInstructions: LocalizedStringResource {
+        settings.onboardingShortcutMode.instructions(for: dictationShortcut)
+    }
+
+    // Keystorm excludes its own windows from automatic insertion, even with Accessibility access.
+    var practiceInstructions: LocalizedStringResource {
+        if settings.onboardingCopiesWhenNotInserted {
+            return "Say a sentence. When Keystorm copies it, press ⌘V in the box below."
+        }
+        return "Say a sentence. When you finish, choose Copy last result from the Keystorm menu, then press ⌘V in the box below."
+    }
 
     // MARK: Private
 
@@ -425,7 +442,7 @@ final class OnboardingModel {
         case .microphone: microphone == .authorized
         case .textModel: state(of: .text) == .installed
         case .accessibility: accessibilityTrusted
-        case .dictationShortcut: settings.onboardingShortcut(for: .toggleDictation) != nil
+        case .dictationShortcut: dictationShortcut != nil
         }
     }
 }

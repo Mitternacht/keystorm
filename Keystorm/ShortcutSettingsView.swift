@@ -18,8 +18,8 @@ struct ShortcutSettingsView: View {
                 .accessibilityIdentifier("dictationShortcutMode")
             } header: { Text("Dictation shortcut") } footer: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(manager.dictationShortcutMode.detail)
-                    Text("Press Esc while dictating to cancel and keep the saved audio.")
+                    Text(manager.dictationInstructions)
+                    Text("Press Esc to cancel dictation. Saved audio stays in History.")
                 }
             }
             Section {
@@ -34,8 +34,8 @@ struct ShortcutSettingsView: View {
                 }
             } header: { Text("Global shortcuts") } footer: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Shortcuts work while Keystorm is running, including when its window is closed. Key combinations register with macOS and need no permission. A single modifier key such as Fn or right ⌘ is watched through Accessibility, which Keystorm already asks for to insert text.")
-                    Text("Hold mode applies to developer brief recording. How the dictation shortcut reacts is set above; pause/resume has a separate shortcut.")
+                    Text("Shortcuts work even when the Keystorm window is closed. Key combinations don’t need special permission. Using a single key like Fn requires Accessibility access.")
+                    Text("The developer brief shortcut has its own hold setting. You can assign a separate shortcut to pause and resume dictation.")
                 }
             }
             Section {
@@ -43,17 +43,13 @@ struct ShortcutSettingsView: View {
                     StatusMessage(.warning, Text(message))
                     Button("Open Accessibility settings") { Self.openAccessibilitySettings() }
                 }
-                HStack {
-                    Button("Retry registration") { manager.retryRegistration() }
-                    Spacer()
-                    Text("Last dispatch: \(Double(manager.lastDispatchNanoseconds) / 1_000_000, specifier: "%.2f") ms")
-                        .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
-                }
+                Button("Retry shortcuts") { manager.retryRegistration() }
                 if let error = manager.lastError { StatusMessage(.error, Text(error)) }
-            } header: { Text("Registration") } footer: {
+            } header: { Text("Shortcut help") } footer: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Use Command, Option, or Control. Assignments follow physical keys; review them after changing keyboard layouts. Some system shortcuts are unavailable. Escape cancels shortcut recording.")
-                    Text("For the dictation shortcut you can also tap one modifier key while recording: Fn, right Option, right Command, or a Control key. Chords like ⌘C never trigger it. On a Mac with a Globe key, set “Press 🌐 to” to “Do Nothing” in System Settings → Keyboard so macOS does not act on it too.")
+                    Text("Include Command, Option or Control. Some combinations belong to macOS. Shortcuts stay on the same physical keys if you change keyboard layouts. Press Esc to cancel an assignment.")
+                    Text("For dictation, you can also tap Fn or either Command, Option or Control key on its own. Using it in a combination like ⌘C won’t start dictation.")
+                    Text("If the Globe key also triggers a system action, open Keyboard in System Settings and set “Press 🌐 to” to “Do Nothing”.")
                 }
             }
             LaunchAtLoginControl()
@@ -92,7 +88,7 @@ private struct LaunchAtLoginControl: View {
             if let error { StatusMessage(.error, Text(error)) }
             Button("Refresh login status") { refresh() }.disabled(busy)
         } header: { Text("Startup") } footer: {
-            Text("Optional. Keeps your shortcuts available after signing in. Recording still starts only when you request it.")
+            Text("Your shortcuts work as soon as you sign in. Recording starts only when you ask.")
         }
         .task { refresh() }
     }

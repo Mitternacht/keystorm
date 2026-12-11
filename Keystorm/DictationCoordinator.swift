@@ -151,7 +151,7 @@ final class DictationCoordinator {
     var resultText = "" {
         didSet { saveEditedResult() }
     }
-    private(set) var message = "Ready for local dictation." {
+    private(set) var message = "Choose Start dictation to record here." {
         didSet { messageRevision &+= 1 }
     }
     /// Advances on every `message` assignment, so views can announce a repeated identical status
@@ -191,7 +191,19 @@ final class DictationCoordinator {
     var reservesCapture: Bool { hasActiveRecording || isTransforming }
     @ObservationIgnored private let backend: any DictationRecordingBackend
     @ObservationIgnored private let deliveryService: DictationDeliveryService
-    @ObservationIgnored private var target: DictationCapturedTarget?
+    private var target: DictationCapturedTarget?
+
+    /// The intended destination, never a claim that Finish has already delivered the text.
+    var recordingDestination: LocalizedStringResource? {
+        guard state == .recording else { return nil }
+        if recordingPurpose == .longRecording { return "Saves in Keystorm" }
+        if let app = target?.descriptor,
+           !preferences.blockedApplications.contains(where: { $0.bundleIdentifier == app.bundleIdentifier }) {
+            return "Dictating to \(app.appName)"
+        }
+        return preferences.copyWhenNotInserted ? "Copies to clipboard" : "Saves in Keystorm"
+    }
+
     @ObservationIgnored private var revision: DictationTextRevision?
     @ObservationIgnored private var operation: Task<Void, Never>?
     @ObservationIgnored private var correctionGeneration = UUID()
@@ -307,7 +319,7 @@ final class DictationCoordinator {
     }
 
     /// Appended to the delivery outcome when Clean or Email failed and the raw transcript went out instead.
-    private static let cleanupFailedNote = " Cleanup failed, so the raw transcript was used."
+    private static let cleanupFailedNote = " Cleanup failed. Keystorm used the original transcript."
 
     /// Settles a failure with its complete message already in place, so the transition is spoken once
     /// with the reason and the status line does not repeat it after the state changed.
@@ -356,7 +368,7 @@ final class DictationCoordinator {
         releaseTarget()
         resultText = ""
         destinationLabel = "Copy after recording"
-        message = "Ready for local dictation."
+        message = "Choose Start dictation to record here."
     }
 
     func toggle() {
@@ -489,10 +501,10 @@ final class DictationCoordinator {
             switch captured.strategy {
             case .qualifiedTextEdit:
                 destinationLabel = captured.descriptor.appName
-                message = "Recording locally. Finish to insert in \(destinationLabel)."
+                message = "Choose Finish to insert the text in \(destinationLabel)."
             case .pasteFallback:
                 destinationLabel = "Paste into \(captured.descriptor.appName)"
-                message = "Recording locally. Finish to paste into \(captured.descriptor.appName)."
+                message = "Choose Finish to paste into \(captured.descriptor.appName)."
             }
         case .unavailable(let reason):
             destinationLabel = "Copy after recording"
@@ -502,7 +514,7 @@ final class DictationCoordinator {
         if !longRecording && !recordingHUDDismissed { processingCueID = UUID() }
         if longRecording {
             destinationLabel = "Editor after recording"
-            message = "Recording locally. Finish opens the transcript in this editor."
+            message = "Choose Finish to open the transcript here."
             clearCapturedContext()
         }
         announceStateChange(from: previousState)
@@ -558,7 +570,7 @@ final class DictationCoordinator {
                 guard !Task.isCancelled, !self.cancelling else { return }
                 if resuming { self.captureInterruption = nil; self.captureSuspension = nil }
                 self.state = resuming ? .recording : .paused
-                self.message = resuming ? "Recording locally." : "Paused. Resume continues the same recording."
+                self.message = resuming ? "Recording." : "Recording paused."
             } catch { self.message = error.localizedDescription }
         }
     }
@@ -586,7 +598,7 @@ final class DictationCoordinator {
         cleanupFailureReason = nil
         processingPhase = .transcribing
         state = .processing
-        message = "Finishing the saved audio on this Mac…"
+        message = "Transcribing…"
         let interruptedBeforeFinish = captureInterruption != nil
         operation = Task { [weak self] in
             guard let self else { return }
@@ -668,18 +680,18 @@ final class DictationCoordinator {
                     try Task.checkCancellation()
                     if receipt.outcome == .confirmed { observationContext = (target, output, requestID) }
                 } else if self.cleanupFailureReason != nil {
-                    self.message = "Cleanup failed, so the raw transcript was used. It is saved locally; review or copy when ready."
+                    self.message = "Cleanup failed. You can edit or copy the original transcript here."
                 } else {
                     self.message = requestedMode.transformsOnFinish ?
                         (requestedMode == .email ? "Email text" : "Clean text") +
-                        " saved locally. The original is in Versions. Review or copy when ready." :
-                        "Saved locally. Review or edit the text, then copy it."
+                        " saved locally. Find the original in Versions." :
+                        "Your transcript is saved. You can edit or copy it here."
                 }
                 self.state = .ready
                 if !self.deliveredOnFinish {
                     self.copyIfNotInserted(after: deliveryOutcome, clipboardMustBeKept: clipboardMustBeKept,
-                        confirmation: (self.cleanupFailureReason == nil ? "" : "Cleanup failed, so the raw transcript was used. ") +
-                            "Copied to the clipboard. Paste it where you want it.")
+                        confirmation: (self.cleanupFailureReason == nil ? "" : "Cleanup failed. Keystorm used the original transcript. ") +
+                            "Copied. Press ⌘V to paste.")
                 }
                 // The text is complete as far as the speech model went; say where it may not be.
                 if let completionNotice, !self.message.contains(completionNotice) { self.message += " " + completionNotice }
@@ -732,7 +744,7 @@ final class DictationCoordinator {
                 } else if !deliveryAttempted {
                     // Nothing was handed to the destination, so the saved text is copied like any other result.
                     self.copyIfNotInserted(after: nil, confirmation: error.localizedDescription +
-                        " Copied to the clipboard. Paste it where you want it.")
+                        " Copied. Press ⌘V to paste.")
                 }
             }
             if let (destination, source, deliveryID) = observationContext {
@@ -751,8 +763,8 @@ final class DictationCoordinator {
         try requireCurrentOutput(source, handle: handle)
         processingPhase = .cleaning
         message = finishMode == .email ?
-            "Formatting the saved transcript as an email on this Mac…" :
-            "Cleaning the saved transcript on this Mac…"
+            "Formatting your email…" :
+            "Cleaning up the transcript…"
         let cleaned = try await backend.dictationTransform(handle, source: source, mode: finishMode, context: context)
         try Task.checkCancellation()
         guard finishMode.preservesLexicalSequence,
@@ -871,7 +883,7 @@ final class DictationCoordinator {
         default: state = .failed
         }
         announcesStateChanges = announces
-        message = state == .paused ? "Saved recording paused. Resume or finish when ready." :
+        message = state == .paused ? "Recording paused. Choose Resume or Finish." :
             (metadata.failureMessage ?? metadata.delivery?.detail ?? "Saved on this Mac.")
     }
 
@@ -973,7 +985,7 @@ final class DictationCoordinator {
                     }
                     self.previewSource = source
                     self.longTransformPreview = result
-                    self.message = "Section previews ready. Review all sections before applying; the original remains saved."
+                    self.message = "Review each section before you apply it. Keystorm keeps the original."
                 } else {
                     let result = try await self.backend.dictationTransform(handle, source: source, mode: mode)
                     try Task.checkCancellation()
@@ -987,7 +999,7 @@ final class DictationCoordinator {
                     }
                     self.previewSource = source
                     self.transformPreview = result
-                    self.message = "Preview ready. Review it before applying; your saved text is unchanged."
+                    self.message = "Review the preview before you apply it. Your saved text hasn’t changed."
                 }
             } catch is CancellationError {
                 if self.transformGeneration == generation { self.message = "Preview cancelled. Your saved text is unchanged." }
@@ -1184,7 +1196,7 @@ final class DictationCoordinator {
                 self.wantsRecordingHUD = unfinishedDestination.wantsHUD
                 self.cancelling = false
                 self.state = unfinishedDestination.state
-                self.message = discarding ? "Ready for local dictation." : "Cancelled. Nothing was inserted."
+                self.message = discarding ? "Choose Start dictation to record here." : "Cancelled. Nothing was inserted."
                 return
             }
             if !interruptProcessing || existingHandle == nil, let startedHandle = self.handle {
@@ -1220,7 +1232,7 @@ final class DictationCoordinator {
                 self.resultText = ""
                 self.wantsRecordingHUD = false
                 self.state = .idle
-                self.message = "Ready for local dictation."
+                self.message = "Choose Start dictation to record here."
                 let revision = self.messageRevision
                 if let discardSessionID, !(await self.backend.dictationDiscard(sessionID: discardSessionID)),
                    self.state == .idle, self.messageRevision == revision {
@@ -1248,13 +1260,13 @@ final class DictationCoordinator {
         switch status {
         case .recording:
             // A processing operation owns its transitions, never a clock/metadata observer.
-            if state == .paused { state = .recording; message = "Recording locally." }
+            if state == .paused { state = .recording; message = "Recording." }
         case .paused:
             if state == .recording {
                 releaseTarget()
                 destinationLabel = "Copy after recording"
                 state = .paused
-                message = "Recording stopped. Saved audio is paused; resume explicitly."
+                message = "Recording paused. Choose Resume to keep recording."
             }
         case .suspended(let reason):
             // Only a live recording moves. A paused or finishing one already owns its message and destination.
@@ -1267,7 +1279,7 @@ final class DictationCoordinator {
             clearCapturedContext()
             releaseTarget()
             destinationLabel = "Copy after recording"
-            let detail = "Recording interrupted: " + reason + " Saved audio is kept; automatic insertion is disabled."
+            let detail = "Recording interrupted: " + reason + " Keystorm kept the audio it saved and won’t paste this recording automatically."
             captureInterruption = detail
             // This observer re-runs without user action; reassigning the same text would be a new status.
             if message != detail { message = detail }

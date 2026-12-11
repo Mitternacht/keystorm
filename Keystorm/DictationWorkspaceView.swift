@@ -39,7 +39,7 @@ struct DictationWorkspaceView: View {
                         }
                     })
             } else {
-                ProgressView("Opening local dictation…")
+                ProgressView("Opening Keystorm…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
@@ -83,7 +83,7 @@ private struct DictationMainWorkspace: View {
                 openDeveloperBriefs: openDeveloperBriefs)
         } detail: {
             DictationEditorPane(coordinator: coordinator, model: model,
-                shortcut: interactions.shortcuts.shortcut(for: .toggleDictation)?.displayName)
+                shortcutInstructions: interactions.shortcuts.dictationInstructions)
         }
         .navigationSplitViewStyle(.balanced)
         .navigationTitle("Keystorm")
@@ -112,7 +112,7 @@ private struct DictationMainWorkspace: View {
                 Button { showDictionary = true } label: {
                     Label("Dictionary", systemImage: "character.book.closed")
                 }
-                .help("Add your own words, and review the terminology learned from your transcript corrections")
+                .help("Add words or review suggestions from your corrections")
                 .accessibilityIdentifier("dictation.dictionary")
                 .disabled(coordinator.hasActiveRecording || coordinator.isTransitioning ||
                     model.isRecording || model.isCaptureTransitioning)
@@ -538,7 +538,7 @@ private struct DictationHistoryRow: View {
 private struct DictationEditorPane: View {
     @Bindable var coordinator: DictationCoordinator
     let model: WorkspaceModel
-    let shortcut: String?
+    let shortcutInstructions: LocalizedStringResource
 
     var body: some View {
         // The transcript is the bottom layer: plain text on the window background. It is the last item in the
@@ -574,7 +574,7 @@ private struct DictationEditorPane: View {
             .padding(.top, 24)
             HStack(alignment: .top, spacing: 0) {
                 DictationResultEditor(text: $coordinator.resultText, state: coordinator.state,
-                    shortcut: shortcut, editable: coordinator.state == .ready && !coordinator.isTransitioning && !model.isLoadingHistorySelection &&
+                    shortcutInstructions: shortcutInstructions, editable: coordinator.state == .ready && !coordinator.isTransitioning && !model.isLoadingHistorySelection &&
                         !coordinator.hasTransformPreview)
                 if let preview = coordinator.transformPreview {
                     DictationRewritePreview(preview: preview, isApplying: coordinator.isTransitioning,
@@ -657,7 +657,7 @@ private struct DictationModePicker: View {
         .pickerStyle(.segmented)
         .fixedSize()
         .disabled(isLocked)
-        .help("Clean and Email run automatically when you finish. If either cannot complete safely, your original stays saved for review.")
+        .help("Clean and Email run when you finish. If either fails, Keystorm uses the original transcript.")
         .accessibilityIdentifier("dictation.quickMode")
     }
 }
@@ -697,12 +697,12 @@ private struct DictationContextControl: View {
             .disabled(isLocked)
             if preferences.contextMode != .off {
                 Text(preferences.contextMode == .nearbyText
-                     ? "Use a small amount of nearby text for punctuation. It stays temporary."
-                     : "Use the app's formatting profile. Field contents are excluded.")
+                     ? "Keystorm briefly uses nearby text to choose punctuation."
+                     : "Keystorm uses the app’s formatting rules without reading the field for context.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
-        .help("Context is captured once when recording starts. It only guides formatting; your words stay unchanged.")
+        .help("Keystorm checks context once when you start recording. It only affects formatting.")
     }
 }
 
@@ -737,7 +737,7 @@ private struct DictationPaneHeader: View {
 private struct DictationResultEditor: View {
     @Binding var text: String
     let state: DictationFlowState
-    let shortcut: String?
+    let shortcutInstructions: LocalizedStringResource
     let editable: Bool
 
     var body: some View {
@@ -751,11 +751,11 @@ private struct DictationResultEditor: View {
                 .padding(.horizontal, 27)
                 .disabled(!editable)
                 .accessibilityLabel("Dictation text")
-                .accessibilityHint(DictationEmptyResult(state: state, shortcut: shortcut).accessibilityGuidance,
+                .accessibilityHint(DictationEmptyResult(state: state, shortcutInstructions: shortcutInstructions).accessibilityGuidance,
                     isEnabled: text.isEmpty)
                 .accessibilityIdentifier("dictation.result")
             if text.isEmpty {
-                DictationEmptyResult(state: state, shortcut: shortcut)
+                DictationEmptyResult(state: state, shortcutInstructions: shortcutInstructions)
                     .padding(32)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
@@ -770,7 +770,7 @@ private struct DictationResultEditor: View {
 
 private struct DictationEmptyResult: View {
     let state: DictationFlowState
-    let shortcut: String?
+    let shortcutInstructions: LocalizedStringResource
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -784,45 +784,36 @@ private struct DictationEmptyResult: View {
             }
         } description: {
             Text(detail)
-        } actions: {
-            if state == .idle || state == .ready, let shortcut {
-                Text(shortcut).font(.callout.monospaced())
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(.quaternary, in: .rect(cornerRadius: 8))
-            }
         }
         .frame(maxWidth: 420)
     }
 
-    /// The visual empty state is hidden from VoiceOver, so the editor carries the same guidance as its hint.
+    /// The editor carries the same hint as the visual placeholder.
     var accessibilityGuidance: Text {
-        if state == .idle || state == .ready, let shortcut {
-            Text("\(Text(detail)) Your shortcut is \(shortcut).",
-                comment: "Editor hint when no text exists. The first variable is the usage guidance; the second is the global dictation keyboard shortcut.")
-        } else {
-            Text(detail)
-        }
+        Text(detail)
     }
 
     private var title: LocalizedStringResource {
         switch state {
-        case .recording: "Listening."
-        case .paused: "Take your time."
-        case .starting: "Opening your microphone…"
-        case .processing: "Transcribing locally…"
-        case .failed: "Your words stay yours."
-        case .idle, .ready: "Speak freely."
+        case .recording: "Listening"
+        case .paused: "Recording paused"
+        case .starting: "Starting the microphone…"
+        case .processing: "Finishing dictation…"
+        case .failed: "Dictation stopped"
+        case .idle: "Click a text field in another app"
+        case .ready: "No text yet"
         }
     }
 
     private var detail: LocalizedStringResource {
         switch state {
-        case .recording: "Mix English and German naturally. Pause whenever you need."
-        case .paused: "Resume the same recording, or finish to get your text."
-        case .starting: "Your audio will be saved on this Mac."
-        case .processing: "Your recording is saved. Your text will appear here."
-        case .failed: "Check the message below, then try again."
-        case .idle, .ready: "Start here to record and copy. Use your shortcut in another app to dictate into its text field."
+        case .recording: "You can switch between English and German as you speak."
+        case .paused: "Resume to keep recording or choose Finish to get your text."
+        case .starting: "Keystorm saves the audio on this Mac."
+        case .processing: "Your transcript will appear here."
+        case .failed: "Check the message above before trying again."
+        case .idle: shortcutInstructions
+        case .ready: "Type here or start a new dictation."
         }
     }
 }
@@ -1001,11 +992,11 @@ private struct DictationRewritePreview: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             if preview.mode.translationTarget != nil {
-                Text("Check the meaning before applying. Local checks compare digits, links, paths, handles and code exactly; spelled-out numbers, names and meaning are not checked.")
+                Text("Make sure the translation keeps the same meaning. Check names and numbers written as words. Keystorm checks digits, links, paths, handles and code for exact matches.")
                     .font(.caption).foregroundStyle(.secondary)
                     .accessibilityIdentifier("dictation.preview.translationNotice")
             }
-            Text("Your saved text stays unchanged until you apply.")
+            Text("Choose Apply to save this version.")
                 .font(.caption).foregroundStyle(.secondary)
             GlassEffectContainer(spacing: 8) {
                 HStack {
@@ -1046,7 +1037,7 @@ private struct DictationLongRewritePreview: View {
                 Spacer()
                 Text("\(result.plan.chunks.count) sections").font(.callout).foregroundStyle(.secondary)
             }
-            Text("Each section keeps its own source. Review the complete draft before applying.")
+            Text("Compare each section with the original before you apply the draft.")
                 .font(.caption).foregroundStyle(.secondary)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 20) {
@@ -1194,7 +1185,7 @@ private struct DictationCaptureControls: View {
                 .buttonStyle(.glass)
                 .glassEffectID("cancel", in: namespace)
                 .accessibilityIdentifier("dictation.cancel")
-                .help("Cancel dictation and keep the saved audio. Once insertion begins, it must finish.")
+                .help("Cancel and keep the saved audio. You can’t cancel once Keystorm starts inserting text.")
                 .disabled(!coordinator.canCancel)
             } else {
                 Button(action: coordinator.toggle) {
@@ -1335,7 +1326,7 @@ private struct DictationDesignPreview: View {
                 .frame(width: 250)
                 .background(.regularMaterial)
             Divider()
-            DictationEditorPane(coordinator: coordinator, model: model, shortcut: "⌥⇧⌘D")
+            DictationEditorPane(coordinator: coordinator, model: model, shortcutInstructions: DictationShortcutMode.tapOrHold.instructions(for: "⌥Space"))
         }
         .frame(width: 1180, height: 780)
         .preferredColorScheme(colorScheme)
@@ -1374,7 +1365,7 @@ private struct DictationRewriteDesignPreview: View {
             HStack(alignment: .top, spacing: 20) {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Saved text").font(.headline)
-                    DictationResultEditor(text: $source, state: .ready, shortcut: nil, editable: false)
+                    DictationResultEditor(text: $source, state: .ready, shortcutInstructions: DictationShortcutMode.toggle.instructions(for: nil), editable: false)
                 }
                 DictationRewritePreview(preview: candidate, isApplying: false, apply: {}, dismiss: {})
             }

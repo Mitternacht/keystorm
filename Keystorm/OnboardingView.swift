@@ -487,9 +487,9 @@ private struct OnboardingAccessibilityStep: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             OnboardingStepHeader(systemImage: OnboardingStep.accessibility.systemImage, title: "Accessibility",
-                message: "With Accessibility access, Keystorm can put finished dictation into the text field where you started. Without it, dictation is Copy-only.")
+                message: "Allow Keystorm to put your words in the text field where you started.")
             OnboardingStatusLine(isSatisfied: model.accessibilityTrusted,
-                text: model.accessibilityTrusted ? "Accessibility access is on." : "Accessibility access is off, so dictation is Copy-only.")
+                text: model.accessibilityTrusted ? "Accessibility access is on." : "Accessibility access is off. You can still dictate and copy your text.")
             OnboardingButtonRow {
                 if !model.accessibilityTrusted {
                     Button("Request Access…") { model.requestAccessibilityAccess() }
@@ -509,17 +509,17 @@ private struct OnboardingAccessibilityStep: View {
             GroupBox("With Accessibility access") {
                 VStack(alignment: .leading, spacing: 10) {
                     OnboardingPoint(systemImage: "doc.text",
-                        text: "In TextEdit, Keystorm inserts the finished text into the field you started in and checks that it arrived.")
+                        text: "In TextEdit, Keystorm checks that your words appeared in the right place.")
                     OnboardingPoint(systemImage: "doc.on.clipboard", text: pasteDescription)
                     OnboardingPoint(systemImage: "lock",
-                        text: "Known terminal apps, recognized terminals inside editors, and password fields are never pasted into.")
+                        text: "Keystorm skips password fields and terminals it recognizes, including those inside editors.")
                 }
                 .padding(6)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            GroupBox("Copy-only mode") {
+            GroupBox("When you need to paste by hand") {
                 OnboardingPoint(systemImage: "doc.on.doc",
-                    text: "Without Accessibility access, Keystorm still records and transcribes. When you finish, the text stays in Keystorm for you to copy and paste yourself. Keystorm also keeps the result to copy whenever a field can’t be checked safely.")
+                    text: "If access is off or Keystorm can’t verify the field, choose Copy last result from the Keystorm menu. Click where you want the text and press ⌘V.")
                     .padding(6)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -528,16 +528,16 @@ private struct OnboardingAccessibilityStep: View {
 
     private var deliveryMode: LocalizedStringResource {
         switch model.deliveryMode {
-        case .copyOnly: "Copy-only"
-        case .textEditOnly: "Inserted in TextEdit; Copy-only elsewhere"
-        case .textEditAndPaste: "Inserted in TextEdit; pasted in other apps"
+        case .copyOnly: "Copy and paste by hand"
+        case .textEditOnly: "Automatic in TextEdit only"
+        case .textEditAndPaste: "Automatic in supported fields"
         }
     }
 
     private var pasteDescription: LocalizedStringResource {
         model.pastesIntoOtherApps
-            ? "In other apps, Paste into other apps is on: when Keystorm can check the text field you started in, it pastes there. Those apps can’t confirm what they received, and support varies by app, so check the result."
-            : "In other apps, Paste into other apps is off, so the result stays in Keystorm to copy. You can turn it on in Settings → Dictation."
+            ? "Other apps can’t confirm what appeared. Keep the cursor where you started and check the text before pasting again."
+            : "For automatic paste in other apps, turn on Paste into other apps in Settings under Dictation."
     }
 }
 
@@ -547,7 +547,7 @@ private struct OnboardingShortcutsStep: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             OnboardingStepHeader(systemImage: OnboardingStep.shortcuts.systemImage, title: "Shortcuts",
-                message: "These shortcuts work in any app while Keystorm is running, even when its window is closed.")
+                message: "Shortcuts work across apps while Keystorm is running, even with its window closed.")
             GroupBox {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(model.shortcutRows) { row in
@@ -560,7 +560,7 @@ private struct OnboardingShortcutsStep: View {
             if !others.isEmpty {
                 GroupBox("Also assigned") {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("These work in any app too. Change or clear them in Settings.")
+                        Text("You can change or clear these in Settings.")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -572,14 +572,9 @@ private struct OnboardingShortcutsStep: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            if let shortcut = model.dictationShortcut {
-                Text("Press \(shortcut) to start dictating, and press it again to finish. To have the text inserted or pasted, start with the cursor in the text field where the words should go.")
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                Text("No dictation shortcut is assigned. Assign one in Settings, or start dictation from the Keystorm menu bar icon.")
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Text("Verbatim, the default mode, delivers the speech model’s text without rewriting it. Clean and Email tidy it up on this Mac when you finish, and need the text model.")
+            Text(model.dictationInstructions)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Verbatim keeps the original transcript. Clean and Email use the text model on your Mac to edit it when you finish.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             SettingsLink { Text("Change Shortcuts in Settings…") }
@@ -589,23 +584,17 @@ private struct OnboardingShortcutsStep: View {
     }
 }
 
-/// The last step: dictate into a field inside this window, so the whole path is tried before Done.
+/// This practice field is inside Keystorm, so it only receives text the person pastes or types.
 private struct OnboardingPracticeStep: View {
     @Bindable var model: OnboardingModel
     @FocusState private var fieldFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            OnboardingStepHeader(systemImage: OnboardingStep.practice.systemImage, title: "Try it",
-                message: "Click in the box, press your dictation shortcut, say a sentence, and press the shortcut again.")
-            if let shortcut = model.dictationShortcut {
-                Text("Your shortcut: \(shortcut)")
-                    .font(.headline)
-            } else {
-                Text("No dictation shortcut is assigned. Start dictation from the Keystorm menu bar icon.")
-                    .font(.headline)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            OnboardingStepHeader(systemImage: OnboardingStep.practice.systemImage, title: "Try dictation",
+                message: model.dictationInstructions)
+            Text(model.practiceInstructions)
+                .fixedSize(horizontal: false, vertical: true)
             TextEditor(text: $model.practiceText)
                 .focused($fieldFocused)
                 .font(.body)
@@ -621,20 +610,24 @@ private struct OnboardingPracticeStep: View {
                                       lineWidth: fieldFocused ? 2 : 1)
                 }
                 .accessibilityLabel("Practice text field")
-                .accessibilityHint("Press your dictation shortcut and speak. The text appears here.")
+                .accessibilityHint("Press ⌘V to paste your dictation.")
                 .accessibilityIdentifier("onboarding.practice.field")
-            OnboardingStatusLine(isSatisfied: model.status(of: .practice) == .complete,
-                text: model.status(of: .practice) == .complete ? "Dictation reached the field." : "Nothing dictated yet.")
-            if model.deliveryMode == .copyOnly {
-                Text("Accessibility access is off, so finished dictation is copied instead of inserted. Press ⌘V in the box to paste it.")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            Group {
+                if !model.isReadyToDictate {
+                    Text("Install the speech model and allow microphone access before you try dictation.")
+                } else {
+                    switch model.deliveryMode {
+                    case .textEditAndPaste:
+                        Text("To try automatic paste, start dictation in a text field in another app.")
+                    case .textEditOnly:
+                        Text("To try automatic insertion, start dictation in TextEdit.")
+                    case .copyOnly:
+                        Text("Allow Accessibility access if you want Keystorm to paste into other apps.")
+                    }
+                }
             }
-            if !model.isReadyToDictate {
-                Text("Dictation needs the speech model and microphone access first. Go back to those steps.")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
         .onAppear { fieldFocused = true }
     }
@@ -774,6 +767,8 @@ private final class PreviewOnboardingSettings: OnboardingSettingsProviding {
         ShortcutPreferences.defaults.shortcuts[action.rawValue]?.displayName
     }
     func onboardingShortcutRegistration(for action: ShortcutAction) -> ShortcutRegistration? { .registered }
+    let onboardingShortcutMode = DictationShortcutMode.tapOrHold
+    let onboardingCopiesWhenNotInserted = true
     var onboardingPastesIntoOtherApps: Bool { true }
 }
 

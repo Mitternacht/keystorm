@@ -39,6 +39,8 @@ private final class ReadinessPermissions: OnboardingPermissionProviding {
 private final class ReadinessSettings: OnboardingSettingsProviding {
     func onboardingShortcut(for action: ShortcutAction) -> String? { "⌥Space" }
     func onboardingShortcutRegistration(for action: ShortcutAction) -> ShortcutRegistration? { .registered }
+    let onboardingShortcutMode = DictationShortcutMode.tapOrHold
+    let onboardingCopiesWhenNotInserted = true
     var onboardingPastesIntoOtherApps: Bool { true }
 }
 
@@ -134,7 +136,7 @@ struct OnboardingReadinessTests {
 
     // MARK: Practice step
 
-    @Test("The practice step is last, and counts as done once something was dictated into it")
+    @Test("Practice is optional and accepts any nonempty text")
     func practiceStep() {
         let model = makeModel()
         #expect(OnboardingStep.allCases.last == .practice)

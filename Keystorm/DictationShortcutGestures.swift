@@ -19,11 +19,14 @@ enum DictationShortcutMode: String, CaseIterable, Codable, Identifiable, Sendabl
         }
     }
 
-    var detail: LocalizedStringResource {
-        switch self {
-        case .toggle: "Press the shortcut to start dictating, and press it again to finish."
-        case .pushToTalk: "Dictation records while you hold the shortcut and finishes when you let go."
-        case .tapOrHold: "A quick tap starts dictation and the next press finishes it. Hold the shortcut to record only while it is held."
+    func instructions(for shortcut: String?) -> LocalizedStringResource {
+        guard let shortcut else {
+            return "In the Keystorm menu, choose Start dictation. When you’re done, choose Finish dictation."
+        }
+        return switch self {
+        case .toggle: "Press \(shortcut) to start. Press it again to finish."
+        case .pushToTalk: "Hold \(shortcut) while you speak. Release to finish."
+        case .tapOrHold: "Tap \(shortcut) to start and tap again to finish. Or hold it while you speak."
         }
     }
 }

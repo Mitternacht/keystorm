@@ -22,9 +22,9 @@ enum DictationQuickMode: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         // Verbatim delivers the speech model's text unchanged; that model can write spoken numbers as
         // digits (observed 2026-10-20: spoken "fünf" came out as "5"), and nothing in Keystorm undoes it.
-        case .verbatim: "Finish with the words you spoke. The speech model can write spoken numbers as digits, so “fünf” becomes “5”."
-        case .clean: "Clean up punctuation and fillers on this Mac when you finish. Your original is always saved."
-        case .email: "Clean up and split into email paragraphs on this Mac when you finish. Nothing is added or translated, and your original is always saved."
+        case .verbatim: "Keep the original transcript. The speech model can write spoken numbers as digits. For example, “fünf” becomes “5”."
+        case .clean: "Keystorm fixes punctuation and removes filler words when you finish. You can find the original in Versions."
+        case .email: "Keystorm tidies the text and adds paragraph breaks without adding or translating words. The original stays in Versions."
         }
     }
 

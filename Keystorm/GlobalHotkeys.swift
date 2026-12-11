@@ -289,6 +289,11 @@ final class ShortcutManager {
 
     func shortcut(for action: ShortcutAction) -> GlobalShortcut? { preferences.shortcuts[action.rawValue] }
 
+    var dictationInstructions: LocalizedStringResource {
+        let binding = registration[.toggleDictation] == .registered ? shortcut(for: .toggleDictation)?.displayName : nil
+        return dictationShortcutMode.instructions(for: binding)
+    }
+
     func start() {
         guard !started else { return }
         started = true

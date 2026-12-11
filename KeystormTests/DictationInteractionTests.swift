@@ -66,6 +66,42 @@ struct DictationInteractionTests {
         await rig.close()
     }
 
+    @Test("Changing the live destination and pausing keep a moved panel in place across recordings")
+    func panelPositionSurvivesStatusChanges() async throws {
+        let rig = InteractionRig()
+        let hud = try #require(rig.controller.dictationHUD)
+        defer { rig.controller.stop() }
+        await rig.prepare(.recording)
+        hud.update(preview: "Keep this recording here.")
+        let panel = try #require(hud.panel)
+        let visible = try #require(panel.screen).visibleFrame
+        panel.setFrameOrigin(NSPoint(x: visible.midX - panel.frame.width / 2,
+                                     y: visible.midY - panel.frame.height / 2))
+        let moved = panel.frame
+        rig.flow.preferences.copyWhenNotInserted = true
+        hud.update(preview: "Keep this recording here. Add a second sentence.")
+        #expect(panel.frame == moved)
+        rig.flow.pauseResume()
+        await rig.flow.waitUntilSettled()
+        #expect(rig.flow.state == .paused)
+        #expect(panel.isVisible && panel.frame == moved)
+        rig.flow.pauseResume()
+        await rig.flow.waitUntilSettled()
+        #expect(rig.flow.state == .recording)
+        #expect(panel.frame == moved)
+        rig.flow.preferences.copyWhenNotInserted = false
+        rig.flow.finish()
+        await rig.flow.waitUntilSettled()
+        for _ in 0..<100 where panel.isVisible { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!panel.isVisible)
+        #expect(rig.flow.preferences.bubbleCenter == NSPoint(x: moved.midX, y: moved.midY))
+        await rig.prepare(.recording)
+        hud.update(preview: "Next take.")
+        #expect(panel.isVisible && panel.frame == moved)
+        #expect(!panel.isKeyWindow && !panel.isMainWindow)
+        await rig.close()
+    }
+
     @Test("A Finish queued while opening the microphone owns a cue until cancelled")
     func earlyFinishAndCancelCue() async throws {
         let rig = InteractionRig()

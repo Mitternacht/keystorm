@@ -1351,7 +1351,9 @@ struct DictationPasteFallbackTests {
         await coordinator.waitUntilSettled()
         #expect(coordinator.state == .recording)
         #expect(coordinator.destinationLabel == "Paste into Notes")
-        #expect(coordinator.message == "Recording locally. Finish to paste into Notes.")
+        let destination = try #require(coordinator.recordingDestination)
+        #expect(String(localized: destination) == "Dictating to Notes")
+        #expect(coordinator.message == "Choose Finish to paste into Notes.")
         coordinator.toggle()
         await coordinator.waitUntilSettled()
         #expect(coordinator.state == .ready)
@@ -1456,7 +1458,7 @@ struct DictationPasteFallbackTests {
         // Nothing was pasted, so the finished text is copied for a manual paste into the terminal.
         #expect(backend.deliveries.map(\.state) == [.copied])
         #expect(pasteboard.board.string(forType: .string) == backend.revision.text)
-        #expect(coordinator.message == "Copied to the clipboard. Paste it where you want it.")
+        #expect(coordinator.message == "Copied. Press ⌘V to paste.")
     }
 
     @Test("Paste into other apps defaults on, persists explicitly, and restores from the store")

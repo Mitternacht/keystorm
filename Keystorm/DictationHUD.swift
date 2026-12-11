@@ -119,7 +119,7 @@ final class DictationHUDController {
     }
 
     private func makePanel() -> DictationHUDPanel {
-        let panel = makeFloatingPanel(identifier: "dictation.hud", title: String(localized: "Local dictation"),
+        let panel = makeFloatingPanel(identifier: "dictation.hud", title: String(localized: "Dictation"),
                                       size: DictationBubbleLayout.panelSize)
         panel.isMovableByWindowBackground = true
         let host = DictationHUDHostingView(rootView: DictationHUDView(
@@ -250,6 +250,7 @@ private struct DictationHUDView: View {
             state: coordinator.state,
             presentation: presentation,
             message: coordinator.message,
+            destination: coordinator.recordingDestination,
             isTransitioning: coordinator.isTransitioning,
             pauseResume: { coordinator.pauseResume() },
             finish: { coordinator.finish() },
@@ -263,6 +264,7 @@ private struct DictationBubble: View {
     let state: DictationFlowState
     let presentation: DictationHUDPresentation
     let message: String
+    let destination: LocalizedStringResource?
     let isTransitioning: Bool
     let pauseResume: @MainActor @Sendable () -> Void
     let finish: @MainActor @Sendable () -> Void
@@ -298,9 +300,10 @@ private struct DictationBubble: View {
                         Image(systemName: state == .paused ? "pause.circle" : "mic.slash")
                             .accessibilityHidden(true)
                     }
-                    if !presentation.preview.isEmpty || state == .failed {
-                        Text(status)
+                    if !presentation.preview.isEmpty && state != .failed {
+                        Text(destination ?? status)
                             .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
                     }
                     Spacer(minLength: 4)
                 }
@@ -309,6 +312,7 @@ private struct DictationBubble: View {
                 .allowsWindowActivationEvents()
                 DictationHUDControls(state: state, pauseResume: { pauseResume() }, finish: { finish() },
                                      cancel: { cancel() }, dismiss: { dismiss() })
+                    .fixedSize(horizontal: true, vertical: false)
                     .disabled(isTransitioning)
             }
         }
@@ -329,7 +333,7 @@ private struct DictationBubble: View {
     private var status: LocalizedStringResource {
         switch state {
         case .paused: "Paused"
-        case .failed: "Couldn’t record"
+        case .failed: "Dictation stopped"
         case .starting: "Starting…"
         case .recording: "Listening"
         case .idle, .processing, .ready: "Dictation"
@@ -475,7 +479,8 @@ private struct DictationHUDDesignPreview: View {
         presentation.preview = "Please send Anna the revised wording before Friday. She wants to keep the first paragraph and move the example up."
         presentation.level = level
         for _ in 0..<18 { presentation.wave.update(level: level, elapsed: 0.033) }
-        return DictationBubble(state: state, presentation: presentation, message: "", isTransitioning: false,
+        return DictationBubble(state: state, presentation: presentation, message: "",
+                               destination: state == .recording ? "Dictating to Codex" : nil, isTransitioning: false,
                                pauseResume: {}, finish: {}, cancel: {}, dismiss: {})
             .frame(width: DictationBubbleLayout.panelSize.width, height: DictationBubbleLayout.panelSize.height)
             .allowsHitTesting(false)

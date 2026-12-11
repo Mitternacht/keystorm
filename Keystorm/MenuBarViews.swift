@@ -156,7 +156,7 @@ struct WorkspaceWindowRoot: View {
             if bootstrap.isReady {
                 DictationWorkspaceView(model: bootstrap.workspace, interactions: bootstrap.interactions)
             } else {
-                ProgressView("Opening local dictation…")
+                ProgressView("Opening Keystorm…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .frame(minWidth: 920, minHeight: 650)
             }
