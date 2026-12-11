@@ -49,6 +49,15 @@ enum DictationQuickMode: String, Codable, CaseIterable, Identifiable, Sendable {
 /// A recording snapshots this preference at Start. Tests can omit a defaults store.
 @MainActor @Observable
 final class DictationPreferences {
+    private static let bubbleCenterKey = "dictation.bubbleCenter.v1"
+
+    /// Only a user-moved bubble has a saved location, in global screen coordinates.
+    @ObservationIgnored var bubbleCenter: CGPoint? {
+        didSet {
+            defaults?.set(bubbleCenter.map { [Double($0.x), Double($0.y)] }, forKey: Self.bubbleCenterKey)
+        }
+    }
+
     static let modeKey = "dictation.quickMode.v1"
     static let contextModeKey = "dictation.contextMode.v1"
     static let contextProfileKey = "dictation.contextProfile.v1"
@@ -121,6 +130,10 @@ final class DictationPreferences {
 
     init(defaults: UserDefaults? = nil) {
         self.defaults = defaults
+        if let point = defaults?.array(forKey: Self.bubbleCenterKey) as? [Double],
+           point.count == 2, point.allSatisfy(\.isFinite) {
+            bubbleCenter = CGPoint(x: point[0], y: point[1])
+        }
         let storedMode = defaults?.string(forKey: Self.modeKey)
         self.mode = storedMode.flatMap(DictationQuickMode.init(rawValue:)) ?? .verbatim
         self.keepModelLoaded = ModelResidencyPolicy.stored(in: defaults)

@@ -66,6 +66,11 @@ struct LocalTextPrefixCacheTests {
         #expect(actual == expected)
     }
 
+    private func prepare(_ cache: LocalTextPrefixCache, _ input: LMInput, systemTokens: [Int],
+                         model: any LanguageModel) throws -> LocalTextPrefixCache.Prepared? {
+        try cache.prepare(input, mode: .translateEnglish, system: "", model: model) { _ in systemTokens }
+    }
+
     @Test("A cached hybrid prefix preserves logits and does not retain the preceding source")
     func hybridPrefixIsIsolated() throws {
         let model = try model()
@@ -74,7 +79,7 @@ struct LocalTextPrefixCacheTests {
         for source in [[41, 42, 43], [51, 52, 53, 54], [41, 42, 43]] {
             let input = LMInput(tokens: MLXArray(system + source))
             let expected = try logits(model: model, input: input)
-            let prepared = try #require(try cache.prepare(input, systemTokens: system, model: model))
+            let prepared = try #require(try prepare(cache, input, systemTokens: system, model: model))
             #expect(prepared.input.text.tokens.size == source.count)
             let actual = try logits(model: prepared.model, input: prepared.input)
             #expect(MLX.max(MLX.abs(expected - actual)).item(Float.self) < 0.001)
@@ -92,9 +97,9 @@ struct LocalTextPrefixCacheTests {
         let first = try model()
         let second = try model(seed: 22)
         let system = Array(1...40)
-        _ = try #require(try cache.prepare(LMInput(tokens: MLXArray(system + [41, 42])), systemTokens: system, model: first))
+        _ = try #require(try prepare(cache, LMInput(tokens: MLXArray(system + [41, 42])), systemTokens: system, model: first))
         let input = LMInput(tokens: MLXArray(system + [42, 43]))
-        let next = try #require(try cache.prepare(input, systemTokens: system, model: second))
+        let next = try #require(try prepare(cache, input, systemTokens: system, model: second))
         let expected = try logits(model: second, input: input)
         let actual = try logits(model: next.model, input: next.input)
         let difference = MLX.max(MLX.abs(expected - actual)).item(Float.self)
@@ -104,7 +109,7 @@ struct LocalTextPrefixCacheTests {
         #expect(argMax(actual).item(Int.self) == argMax(expected).item(Int.self))
         try assertSameContinuation(model: second, input: input, prepared: next)
         let changed = Array(11...50)
-        _ = try #require(try cache.prepare(LMInput(tokens: MLXArray(changed + [51, 52])), systemTokens: changed, model: second))
+        _ = try #require(try prepare(cache, LMInput(tokens: MLXArray(changed + [51, 52])), systemTokens: changed, model: second))
         #expect(cache.statistics()["textModelPrefixBuilds"] == 3)
         #expect(cache.statistics()["textModelPrefixHits"] == 0)
         cache.clear()
@@ -117,11 +122,11 @@ struct LocalTextPrefixCacheTests {
             inputTokens: Array(0..<2_001)) == LocalTextPrefixCache.maximumPrefixTokens)
         let model = try model()
         let cache = LocalTextPrefixCache()
-        #expect(try cache.prepare(LMInput(tokens: MLXArray([1, 2, 3])), systemTokens: [1, 2], model: model) == nil)
-        #expect(try cache.prepare(LMInput(tokens: MLXArray(Array(50...95))),
+        #expect(try prepare(cache, LMInput(tokens: MLXArray([1, 2, 3])), systemTokens: [1, 2], model: model) == nil)
+        #expect(try prepare(cache, LMInput(tokens: MLXArray(Array(50...95))),
             systemTokens: Array(1...40), model: model) == nil)
         let system = Array(1...40)
-        #expect(try cache.prepare(LMInput(tokens: MLXArray(system + [41])),
+        #expect(try prepare(cache, LMInput(tokens: MLXArray(system + [41])),
             systemTokens: system, model: model) == nil)
         #expect(cache.statistics()["textModelPrefixBuilds"] == 0)
     }

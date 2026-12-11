@@ -76,6 +76,7 @@ struct DictationCoordinatorTests {
         rig.backend.release(.complete)
         await rig.coordinator.waitUntilSettled()
         #expect(rig.coordinator.state == .paused)
+        #expect(!rig.coordinator.recordingHUDDismissed)
         #expect(rig.coordinator.message.contains("Device lost"))
         #expect(rig.adapter.writeCount == 0)
     }
@@ -384,6 +385,7 @@ struct DictationCoordinatorTests {
         #expect(log.spoken == ["Starting", "Recording", "Transcribing", "Inserted into TextEdit."])
         rig.adapter.protected = true
         rig.coordinator.toggle()
+        await rig.coordinator.waitUntilSettled()
         rig.coordinator.toggle()
         await rig.coordinator.waitUntilSettled()
         let reason = DictationCaptureFailure.secureField.message
@@ -398,6 +400,39 @@ struct DictationCoordinatorTests {
         #expect(rig.adapter.writeCount == 1)
     }
 
+    @Test("Cancelling during Accessibility inspection drops pre-roll and preserves the previous result")
+    func cancelWhileCheckingDestination() async {
+        let rig = CoordinatorRig()
+        rig.coordinator.toggle()
+        await rig.coordinator.waitUntilSettled()
+        rig.coordinator.finish()
+        await rig.coordinator.waitUntilSettled()
+        let previous = rig.coordinator.handle
+        let (entered, signalEntered) = AsyncStream<Void>.makeStream()
+        let (resume, signalResume) = AsyncStream<Void>.makeStream()
+        rig.adapter.beforeStartInspection = {
+            signalEntered.yield(())
+            for await _ in resume { break }
+        }
+        rig.coordinator.toggle()
+        var inspection = entered.makeAsyncIterator()
+        _ = await inspection.next()
+        #expect(rig.coordinator.state == .starting)
+        #expect(rig.backend.prerollArmed)
+        #expect(rig.backend.count(.begin) == 1)
+        #expect(!rig.coordinator.wantsRecordingHUD)
+
+        rig.coordinator.cancel()
+        #expect(!rig.backend.prerollArmed)
+        signalResume.finish()
+        await rig.coordinator.waitUntilSettled()
+        #expect(rig.coordinator.state == .ready)
+        #expect(rig.coordinator.handle == previous)
+        #expect(rig.coordinator.resultText == rig.backend.completedRevision.text)
+        #expect(rig.backend.count(.begin) == 1)
+        #expect(!rig.backend.saved.contains(where: { $0.state == .cancelled }))
+    }
+
     @Test("A second press while Start is still opening the microphone finishes the recording without a third press")
     func pressDuringStartFinishesOnceRecording() async {
         let rig = CoordinatorRig()
@@ -408,6 +443,7 @@ struct DictationCoordinatorTests {
         rig.coordinator.toggle()
         #expect(rig.coordinator.state == .starting)
         #expect(rig.backend.count(.complete) == 0)
+        #expect(rig.coordinator.recordingHUDDismissed)
         rig.backend.release(.begin)
         await rig.coordinator.waitUntilSettled()
         #expect(rig.coordinator.state == .ready)
@@ -542,29 +578,130 @@ struct DictationCoordinatorTests {
         #expect(rig.coordinator.wantsRecordingHUD)
     }
 
-    @Test("A confirmed insertion hides the HUD by itself after showing its outcome; a copied result stays")
-    func deliveredResultHidesHUD() async throws {
+    @Test("Finish immediately dismisses the bubble while transcription and delivery continue",
+          arguments: [true, false])
+    func finishDismissesHUD(canInsert: Bool) async {
         let rig = CoordinatorRig()
-        rig.coordinator.recordingHUDAutoHideDelay = .milliseconds(20)
+        rig.adapter.isTrusted = canInsert
+        rig.backend.suspended = [.complete]
         rig.coordinator.toggle()
         await rig.coordinator.waitUntilSettled()
         rig.coordinator.finish()
+        await rig.backend.waitFor(.complete)
+        #expect(rig.coordinator.recordingHUDDismissed)
+        rig.backend.release(.complete)
         await rig.coordinator.waitUntilSettled()
         #expect(rig.coordinator.state == .ready)
+        #expect(rig.coordinator.recordingHUDDismissed)
+        #expect(rig.adapter.writeCount == (canInsert ? 1 : 0))
+    }
+
+    @Test("Moving the dictation bubble survives live meter ticks, transcript updates and redisplay")
+    func bubbleRemembersUserMove() async throws {
+        let rig = CoordinatorRig()
+        let meter = InputLevelMeter()
+        let controller = DictationHUDController(coordinator: rig.coordinator, levelMeter: meter)
+        defer { controller.hide() }
+        rig.coordinator.toggle()
+        await rig.coordinator.waitUntilSettled()
+        let text = "Please send Anna the revised wording before Friday. She wants to keep the first paragraph and move the example up."
+        controller.update(preview: text)
+        let panel = try #require(controller.panel)
+        let visible = try #require(panel.screen).visibleFrame
+        #expect(rig.coordinator.preferences.bubbleCenter == nil)
+        #expect(!panel.canBecomeKey && !panel.canBecomeMain)
+        #expect(panel.isMovableByWindowBackground)
+        let movedOrigin = NSPoint(x: visible.midX - panel.frame.width / 2,
+                                  y: visible.midY - panel.frame.height / 2)
+        panel.setFrameOrigin(movedOrigin)
+        let moved = panel.frame
+        for amplitude: Float in [0.039, 0.32] {
+            for _ in 0..<2 {
+                meter.publish(rms: amplitude, peak: amplitude * 1.4)
+                try await Task.sleep(for: .milliseconds(33))
+            }
+            #expect(panel.frame == moved)
+        }
+        controller.hide()
+        let center = NSPoint(x: moved.midX, y: moved.midY)
+        #expect(rig.coordinator.preferences.bubbleCenter == center)
+        controller.update(preview: text)
+        #expect(panel.frame == moved)
+        controller.update(preview: text + " Thank you.")
+        #expect(panel.frame == moved)
+        rig.coordinator.cancel()
+        await rig.coordinator.waitUntilSettled()
+    }
+
+    @Test("An explicitly placed dictation bubble survives a relaunch and stays inside the usable screen")
+    func bubblePositionPreferences() throws {
+        let suiteName = "KeystormTests.Bubble.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let preferences = DictationPreferences(defaults: defaults)
+        #expect(preferences.bubbleCenter == nil)
+        let center = NSPoint(x: -38, y: 845)
+        preferences.bubbleCenter = center
+        #expect(DictationPreferences(defaults: defaults).bubbleCenter == center)
+        let visible = NSRect(x: -1200, y: 26, width: 1200, height: 820)
+        let frame = DictationBubbleLayout.frame(size: DictationBubbleLayout.panelSize, visible: visible,
+                                                center: center, isCue: false)
+        #expect(visible.contains(frame))
+        #expect(frame.maxX == visible.maxX && frame.maxY == visible.maxY)
+        let cue = DictationBubbleLayout.frame(size: NSSize(width: 44, height: 44), visible: visible,
+            center: NSPoint(x: frame.midX, y: frame.midY), isCue: true)
+        #expect(cue.midX == frame.midX && cue.midY == frame.midY)
+        preferences.bubbleCenter = nil
+        #expect(DictationPreferences(defaults: defaults).bubbleCenter == nil)
+    }
+
+    @Test("The floating panel follows the newest line as a dictation grows")
+    func panelFollowsNewWords() async throws {
+        let rig = CoordinatorRig()
+        rig.coordinator.toggle()
+        await rig.coordinator.waitUntilSettled()
+        let controller = DictationHUDController(coordinator: rig.coordinator)
+        defer { controller.hide() }
+        let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
+        controller.update(preview: "Here is the first line.")
+        let panel = try #require(NSApp.windows.first { $0 is DictationHUDPanel && !existing.contains(ObjectIdentifier($0)) })
+        let host = try #require(panel.contentView)
+        func scrollView(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            return view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        controller.update(preview: "Monday\nTuesday\nWednesday\nThursday\nFriday\nSaturday\nSend the draft on Sunday.")
+        func showsLatestLine() -> Bool {
+            guard let scroll = scrollView(in: host), let document = scroll.documentView else { return false }
+            let visible = scroll.documentVisibleRect
+            guard document.bounds.height > visible.height + 5 else { return false }
+            return document.isFlipped ? visible.maxY >= document.bounds.maxY - 2 : visible.minY <= document.bounds.minY + 2
+        }
+        for _ in 0..<50 where !showsLatestLine() { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(showsLatestLine())
+        if let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            if let png = bitmap.representation(using: .png, properties: [:]) {
+                Attachment.record(png, named: "dictation-panel.png")
+            }
+        }
+        rig.coordinator.cancel()
+        await rig.coordinator.waitUntilSettled()
+    }
+
+    @Test("A refused start dismisses its notice without opening another recording")
+    func refusedStartHidesHUD() async throws {
+        let rig = CoordinatorRig()
+        rig.coordinator.recordingHUDAutoHideDelay = .milliseconds(5)
+        rig.adapter.protected = true
+        rig.coordinator.toggle()
+        await rig.coordinator.waitUntilSettled()
         for _ in 0..<100 where !rig.coordinator.recordingHUDDismissed {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(rig.coordinator.recordingHUDDismissed)
-
-        let copied = CoordinatorRig()
-        copied.coordinator.recordingHUDAutoHideDelay = .milliseconds(20)
-        copied.adapter.isTrusted = false
-        copied.coordinator.toggle()
-        await copied.coordinator.waitUntilSettled()
-        copied.coordinator.finish()
-        await copied.coordinator.waitUntilSettled()
-        try await Task.sleep(for: .milliseconds(100))
-        #expect(!copied.coordinator.recordingHUDDismissed)
+        #expect(rig.backend.count(.begin) == 0)
     }
 
     @Test("Every status assignment advances the message revision, even when its text repeats")
@@ -966,6 +1103,7 @@ private final class CoordinatorBackend: DictationRecordingBackend {
     var failSaving: DictationDeliveryState?
     /// Mirrors WorkspaceModel.dictationSave, which begins with `try Task.checkCancellation()`.
     var checksCancellationOnSave = false
+    var prerollArmed = false
     var saved: [Saved] = []
     var allHandles: [DictationRecordingHandle] = []
     let trace: CoordinatorTrace
@@ -999,6 +1137,8 @@ private final class CoordinatorBackend: DictationRecordingBackend {
         metadata = DictationRecordingMetadata(id: recording.takeID, state: .recording)
         return recording
     }
+    func dictationArmMicrophone() { prerollArmed = true }
+    func dictationDisarmMicrophone() { prerollArmed = false }
     func dictationPause(_ handle: DictationRecordingHandle) async throws {
         allHandles.append(handle)
         await enter(.pause)
@@ -1044,6 +1184,7 @@ private final class CoordinatorAdapter: DictationDeliveryAdapter {
     var focusReads = 0
     var snapshotReads = 0
     var writeCount = 0
+    var beforeStartInspection: (@MainActor () async -> Void)?
     /// Runs right after the external write, before delivery confirms it.
     var onWrite: (@MainActor () -> Void)?
     let trace: CoordinatorTrace
@@ -1056,6 +1197,11 @@ private final class CoordinatorAdapter: DictationDeliveryAdapter {
     func focusedField(in application: DictationDeliveryApplication) throws -> any DictationDeliveryField {
         focusReads += 1
         return field
+    }
+    func inspectStartField(in application: DictationDeliveryApplication) async throws -> (any DictationDeliveryField, DictationFieldMetadata) {
+        await beforeStartInspection?()
+        let field = try focusedField(in: application)
+        return (field, try metadata(for: field))
     }
     func sameField(_ lhs: any DictationDeliveryField, _ rhs: any DictationDeliveryField) -> Bool { lhs === rhs }
     func metadata(for field: any DictationDeliveryField) throws -> DictationFieldMetadata {

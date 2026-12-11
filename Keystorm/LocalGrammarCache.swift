@@ -7,11 +7,9 @@ import MLXLMCommon
 /// back after completed generation. Failed or cancelled jobs discard their matcher.
 /// At most one reset matcher per schema remains cached, and every active job has its own state.
 final class LocalGrammarCache: @unchecked Sendable {
-    /// The pinned GuidedGenerationLoop omits the sampled token from the model cache
-    /// whenever a grammar fast-forward follows it. Keep normal grammar-masked sampling
-    /// until that upstream path preserves exact history. This retains every constraint
-    /// and model check; only the optional structural-token shortcut is disabled.
-    /// GuidedGenerationHistoryTests covers the production policy and the upstream defect.
+    /// MLX Swift LM 3.33.0 preserves the sampled token across a structural fast-forward.
+    /// Production still uses ordinary grammar-masked sampling. The opt-in quality measurement
+    /// exercises the alternative without changing normal generation.
     static let fastForwardEnabled = false
 
     enum Schema: Hashable, Sendable {
@@ -28,6 +26,7 @@ final class LocalGrammarCache: @unchecked Sendable {
     }
     let tokenizer: GrammarTokenizer
     private let hostTokenizer: (any MLXLMCommon.Tokenizer)?
+    private let transformFastForward: Bool
     private let lock = NSLock()
     private var compilations = 0
     private var matchers = 0
@@ -37,12 +36,13 @@ final class LocalGrammarCache: @unchecked Sendable {
     private var spares: [Schema: GrammarConstraint] = [:]
     let tokenizerMicroseconds: UInt64
 
-    init(hostTokenizer: any MLXLMCommon.Tokenizer) throws {
+    init(hostTokenizer: any MLXLMCommon.Tokenizer, transformFastForward: Bool = LocalGrammarCache.fastForwardEnabled) throws {
         let start = ContinuousClock.now
         let vocabulary = TokenizerVocabExtractor.extractForGrammar(from: hostTokenizer)
         tokenizer = try GrammarTokenizer(vocab: vocabulary.vocab, vocabType: vocabulary.vocabType,
             eosTokenId: Int32(hostTokenizer.eosTokenId ?? 0))
         self.hostTokenizer = hostTokenizer
+        self.transformFastForward = transformFastForward
         tokenizerMicroseconds = Self.microseconds(start.duration(to: .now))
     }
 
@@ -50,6 +50,7 @@ final class LocalGrammarCache: @unchecked Sendable {
     init(tokenizer: GrammarTokenizer) {
         self.tokenizer = tokenizer
         hostTokenizer = nil
+        transformFastForward = false
         tokenizerMicroseconds = 0
     }
 
@@ -126,7 +127,8 @@ final class LocalGrammarCache: @unchecked Sendable {
 
     private func compileLocked(_ schema: Schema) throws -> GrammarConstraint {
         let compiled = try GrammarConstraint(tokenizer: tokenizer, jsonSchema: schema.json,
-            fastForward: Self.fastForwardEnabled && hostTokenizer != nil, hostTokenizer: hostTokenizer)
+            fastForward: schema == .dictationTransform && transformFastForward && hostTokenizer != nil,
+            hostTokenizer: hostTokenizer)
         compilations += 1
         return compiled
     }

@@ -191,11 +191,11 @@ struct MenuBarStatusTests {
         #expect(policies.isEmpty)
     }
 
-    @Test("The workspace opens at launch for Dock apps and isolated runs, not for a menu-bar app")
+    @Test("Only isolated UI runs automatically open the workspace")
     func launchPresentation() {
-        #expect(AppPresentation.presentsWorkspaceAtLaunch(showInDock: true, isolatedRun: false))
-        #expect(AppPresentation.presentsWorkspaceAtLaunch(showInDock: false, isolatedRun: true))
-        #expect(!AppPresentation.presentsWorkspaceAtLaunch(showInDock: false, isolatedRun: false))
+        #expect(!AppPresentation.presentsWorkspaceAtLaunch(isolatedRun: false, hostedUnitTest: false))
+        #expect(AppPresentation.presentsWorkspaceAtLaunch(isolatedRun: true, hostedUnitTest: false))
+        #expect(!AppPresentation.presentsWorkspaceAtLaunch(isolatedRun: true, hostedUnitTest: true))
     }
 
     // MARK: Helpers

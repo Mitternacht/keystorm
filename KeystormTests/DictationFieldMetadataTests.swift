@@ -78,6 +78,17 @@ struct DictationFieldMetadataTests {
         #expect(!DictationFieldMetadata.isSecureLabel(labels))
     }
 
+    @Test func `Secure keyboard entry counts only for the app that holds it`() {
+        #expect(!DictationFieldMetadata.secureEventInputOwnedBy(10, isEnabled: false, holder: 10))
+        #expect(DictationFieldMetadata.secureEventInputOwnedBy(10, isEnabled: true, holder: 10))
+        // Left on by a background password manager or loginwindow: other apps still dictate.
+        #expect(!DictationFieldMetadata.secureEventInputOwnedBy(10, isEnabled: true, holder: 99))
+        // On, but macOS does not say who holds it: fail closed.
+        #expect(DictationFieldMetadata.secureEventInputOwnedBy(10, isEnabled: true, holder: nil))
+        #expect(DictationFieldMetadata.secureEventInputOwnedBy(10, isEnabled: true, holder: 0))
+        #expect(DictationFieldMetadata.secureEventInputOwnedBy(10, isEnabled: true, holder: -1))
+    }
+
     @Test func `Any one secure marker refuses the field, and secure keyboard entry is reported separately`() {
         let plain = DictationFieldMetadata(processIdentifier: 1, role: "AXTextField", subrole: nil,
             isEnabled: true, isProtected: false, selectedTextIsSettable: true, valueIsSettable: true)

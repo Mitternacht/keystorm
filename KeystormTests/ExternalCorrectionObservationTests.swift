@@ -37,6 +37,18 @@ struct ExternalCorrectionObservationTests {
         #expect(fixture.adapter.snapshotReads == reads + 1)
     }
 
+    @Test func `A dictation that got a leading space is still observed for corrections`() async throws {
+        let fixture = try await makeFixture(original: "Kubernettes rollout", prefix: "Meeting at nine.")
+        #expect(fixture.adapter.state.text == "Meeting at nine. Kubernettes rollout Ende.")
+        #expect(fixture.arm())
+        fixture.adapter.setText("Meeting at nine. Kubernetes rollout Ende.")
+        fixture.adapter.emit(.valueChanged)
+        fixture.clock.advance(by: 1.5)
+        let observation = try #require(fixture.box.values.first)
+        #expect(observation.originalText == "Kubernettes rollout")
+        #expect(observation.correctedText == "Kubernetes rollout")
+    }
+
     @Test("Unchanged notifications do not create evidence or periodic reads")
     func unchangedNotificationAndIdleDoNotPoll() async throws {
         let fixture = try await makeFixture()
@@ -201,7 +213,7 @@ struct ExternalCorrectionObservationTests {
         adapter.acknowledgment = .rejected
         let service = DictationDeliveryService(adapter: adapter, ownBundleIdentifier: "test.keystorm", ownProcessIdentifier: 900,
             correctionObservationScheduler: fixture.clock)
-        let target = try capture(service)
+        let target = try await capture(service)
         let id = UUID()
         #expect(await service.deliver("Kubernettes", to: target, deliveryID: id).outcome == .failed)
         let armedAfterFailure = service.startCorrectionObservation(to: target, deliveredText: "Kubernettes", deliveryID: id,
@@ -216,7 +228,7 @@ struct ExternalCorrectionObservationTests {
         #expect(fixture.arm())
         fixture.adapter.setText(fixture.prefix + "Kubernetes" + fixture.suffix)
         fixture.adapter.emit(.valueChanged)
-        if newCapture { _ = fixture.service.captureTarget() }
+        if newCapture { _ = await fixture.service.captureTarget() }
         else { fixture.service.stopCorrectionObservation() }
         let reads = fixture.adapter.snapshotReads
         fixture.adapter.emitLate(.valueChanged)
@@ -242,7 +254,7 @@ struct ExternalCorrectionObservationTests {
         let clock = ExternalObservationTestScheduler()
         var service: DictationDeliveryService? = DictationDeliveryService(adapter: adapter, ownBundleIdentifier: "test.keystorm",
             ownProcessIdentifier: 900, correctionObservationScheduler: clock)
-        let target = try capture(try #require(service))
+        let target = try await capture(try #require(service))
         let id = UUID()
         #expect(await service?.deliver("Kubernettes", to: target, deliveryID: id).outcome == .confirmed)
         #expect(service?.startCorrectionObservation(to: target, deliveredText: "Kubernettes", deliveryID: id,
@@ -260,15 +272,15 @@ struct ExternalCorrectionObservationTests {
         let clock = ExternalObservationTestScheduler()
         let service = DictationDeliveryService(adapter: adapter, ownBundleIdentifier: "test.keystorm", ownProcessIdentifier: 900,
             correctionObservationScheduler: clock)
-        let target = try capture(service)
+        let target = try await capture(service)
         let deliveryID = UUID()
         try #require(await service.deliver(original, to: target, deliveryID: deliveryID).outcome == .confirmed)
         return ExternalObservationFixture(service: service, adapter: adapter, clock: clock, target: target,
             deliveryID: deliveryID, original: original, prefix: prefix, suffix: suffix)
     }
 
-    private func capture(_ service: DictationDeliveryService) throws -> DictationCapturedTarget {
-        guard case .ready(let target) = service.captureTarget() else { throw ExternalObservationTestError.noTarget }
+    private func capture(_ service: DictationDeliveryService) async throws -> DictationCapturedTarget {
+        guard case .ready(let target) = await service.captureTarget() else { throw ExternalObservationTestError.noTarget }
         return target
     }
 }

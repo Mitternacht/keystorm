@@ -15,7 +15,7 @@ struct DictationUndoAndWebEditorTests {
     func undoRestoresReplacedSelection() async throws {
         let adapter = UndoFakeAdapter(text: "Hello world", selection: NSRange(location: 6, length: 5))
         let service = makeService(adapter)
-        let target = try readyTarget(service)
+        let target = try await readyTarget(service)
         let delivered = await service.deliver("Welt", to: target, deliveryID: UUID())
         #expect(delivered.outcome == .confirmed)
         #expect(adapter.text == "Hello Welt")
@@ -37,7 +37,7 @@ struct DictationUndoAndWebEditorTests {
     func undoRemovesCaretInsertion() async throws {
         let adapter = UndoFakeAdapter(text: "Dear Anna, ", selection: NSRange(location: 11, length: 0))
         let service = makeService(adapter)
-        let target = try readyTarget(service)
+        let target = try await readyTarget(service)
         _ = await service.deliver("bis morgen 👩🏽‍💻", to: target, deliveryID: UUID())
         #expect(adapter.text == "Dear Anna, bis morgen 👩🏽‍💻")
         let receipt = await service.undoLastInsertion()
@@ -50,7 +50,7 @@ struct DictationUndoAndWebEditorTests {
     func undoLeavesLaterTypingAlone() async throws {
         let adapter = UndoFakeAdapter(text: "Hello world", selection: NSRange(location: 6, length: 5))
         let service = makeService(adapter)
-        _ = await service.deliver("Welt", to: try readyTarget(service), deliveryID: UUID())
+        _ = await service.deliver("Welt", to: try await readyTarget(service), deliveryID: UUID())
         adapter.type(" and more")
         let receipt = await service.undoLastInsertion()
         #expect(receipt.outcome == .undone)
@@ -61,7 +61,7 @@ struct DictationUndoAndWebEditorTests {
     func undoRefusesWhenTextShifted() async throws {
         let adapter = UndoFakeAdapter(text: "Hello world", selection: NSRange(location: 6, length: 5))
         let service = makeService(adapter)
-        _ = await service.deliver("Welt", to: try readyTarget(service), deliveryID: UUID())
+        _ = await service.deliver("Welt", to: try await readyTarget(service), deliveryID: UUID())
         adapter.text = "Oh! " + adapter.text
         adapter.selection = NSRange(location: adapter.text.utf16.count, length: 0)
         let receipt = await service.undoLastInsertion()
@@ -78,7 +78,7 @@ struct DictationUndoAndWebEditorTests {
         let adapter = UndoFakeAdapter(text: "Hello world", selection: NSRange(location: 6, length: 5))
         let service = makeService(adapter)
         let original = adapter.field
-        _ = await service.deliver("Welt", to: try readyTarget(service), deliveryID: UUID())
+        _ = await service.deliver("Welt", to: try await readyTarget(service), deliveryID: UUID())
         var exclusions = DictationUserExclusions.empty
         switch refusal {
         case .otherField: adapter.field = UndoFakeField()
@@ -104,7 +104,7 @@ struct DictationUndoAndWebEditorTests {
     func undoRejectedByField() async throws {
         let adapter = UndoFakeAdapter(text: "Hello world", selection: NSRange(location: 6, length: 5))
         let service = makeService(adapter)
-        _ = await service.deliver("Welt", to: try readyTarget(service), deliveryID: UUID())
+        _ = await service.deliver("Welt", to: try await readyTarget(service), deliveryID: UUID())
         adapter.rejectsRangeReplacement = true
         let receipt = await service.undoLastInsertion()
         #expect(receipt.outcome == .refused)
@@ -118,7 +118,7 @@ struct DictationUndoAndWebEditorTests {
         let service = makeService(adapter)
         #expect(await service.undoLastInsertion().outcome == .nothingToUndo)
         #expect(!service.canUndoLastInsertion)
-        _ = await service.deliver("Welt", to: try readyTarget(service), deliveryID: UUID())
+        _ = await service.deliver("Welt", to: try await readyTarget(service), deliveryID: UUID())
         #expect(await service.undoLastInsertion().outcome == .undone)
         #expect(await service.undoLastInsertion().outcome == .nothingToUndo)
         #expect(adapter.rangeReplacements.count == 1)
@@ -128,9 +128,9 @@ struct DictationUndoAndWebEditorTests {
     func newDeliverySupersedesOlderRecord() async throws {
         let adapter = UndoFakeAdapter(text: "One", selection: NSRange(location: 3, length: 0))
         let service = makeService(adapter)
-        _ = await service.deliver(" two", to: try readyTarget(service), deliveryID: UUID())
+        _ = await service.deliver(" two", to: try await readyTarget(service), deliveryID: UUID())
         let afterFirst = adapter.text
-        _ = await service.deliver(" three", to: try readyTarget(service), deliveryID: UUID())
+        _ = await service.deliver(" three", to: try await readyTarget(service), deliveryID: UUID())
         #expect(adapter.text == "One two three")
         #expect(await service.undoLastInsertion().outcome == .undone)
         #expect(adapter.text == afterFirst)
@@ -143,7 +143,7 @@ struct DictationUndoAndWebEditorTests {
         let service = makeService(adapter)
         let clock = UndoClock()
         service.undoClock = { clock.now }
-        _ = await service.deliver("Welt", to: try readyTarget(service), deliveryID: UUID())
+        _ = await service.deliver("Welt", to: try await readyTarget(service), deliveryID: UUID())
         #expect(service.canUndoLastInsertion)
         clock.now = clock.now.addingTimeInterval(DictationDeliveryService.undoMaximumAge + 1)
         #expect(!service.canUndoLastInsertion)
@@ -158,7 +158,7 @@ struct DictationUndoAndWebEditorTests {
     func undoPasteFallbackWithShortcut() async throws {
         let adapter = UndoFakeAdapter(text: "Dear Anna, ", selection: NSRange(location: 11, length: 0), app: .notes)
         let service = makeService(adapter)
-        let delivered = await service.deliver("see you soon", to: try readyFallbackTarget(service), deliveryID: UUID())
+        let delivered = await service.deliver("see you soon", to: try await readyFallbackTarget(service), deliveryID: UUID())
         #expect(delivered.outcome == .pasted)
         #expect(adapter.text == "Dear Anna, see you soon")
         #expect(service.canUndoLastInsertion)
@@ -176,7 +176,7 @@ struct DictationUndoAndWebEditorTests {
     func fallbackUndoRefusesAfterTyping() async throws {
         let adapter = UndoFakeAdapter(text: "Dear Anna, ", selection: NSRange(location: 11, length: 0), app: .notes)
         let service = makeService(adapter)
-        _ = await service.deliver("see you soon", to: try readyFallbackTarget(service), deliveryID: UUID())
+        _ = await service.deliver("see you soon", to: try await readyFallbackTarget(service), deliveryID: UUID())
         adapter.type(" tomorrow")
         let receipt = await service.undoLastInsertion()
         #expect(receipt.outcome == .refused)
@@ -185,17 +185,17 @@ struct DictationUndoAndWebEditorTests {
         #expect(service.canUndoLastInsertion)
     }
 
-    @Test("Without a readable caret after the paste, Undo cannot verify and does nothing")
-    func fallbackUndoNeedsCaret() async throws {
+    @Test("A paste without a readable selection stays uncertain and does not offer Undo")
+    func fallbackWithoutReadableSelectionDoesNotOfferUndo() async throws {
         let adapter = UndoFakeAdapter(text: "Dear Anna, ", selection: NSRange(location: 11, length: 0), app: .notes)
         // A plain text field may be captured without a readable selection; then the paste leaves no known caret.
         adapter.selectionIsReadable = false
         let service = makeService(adapter)
-        let delivered = await service.deliver("see you soon", to: try readyFallbackTarget(service), deliveryID: UUID())
-        #expect(delivered.outcome == .pasted)
+        let delivered = await service.deliver("see you soon", to: try await readyFallbackTarget(service), deliveryID: UUID())
+        #expect(delivered.outcome == .uncertain)
+        #expect(!service.canUndoLastInsertion)
         let receipt = await service.undoLastInsertion()
-        #expect(receipt.outcome == .refused)
-        #expect(receipt.message.contains("could not confirm"))
+        #expect(receipt.outcome == .nothingToUndo)
         #expect(adapter.undoShortcuts == 0)
         #expect(adapter.text == "Dear Anna, see you soon")
     }
@@ -204,7 +204,7 @@ struct DictationUndoAndWebEditorTests {
     func fallbackUndoRefusesWhenCaretUnreadable() async throws {
         let adapter = UndoFakeAdapter(text: "Dear Anna, ", selection: NSRange(location: 11, length: 0), app: .notes)
         let service = makeService(adapter)
-        _ = await service.deliver("see you soon", to: try readyFallbackTarget(service), deliveryID: UUID())
+        _ = await service.deliver("see you soon", to: try await readyFallbackTarget(service), deliveryID: UUID())
         adapter.selectionIsReadable = false
         #expect(await service.undoLastInsertion().outcome == .refused)
         #expect(adapter.undoShortcuts == 0)
@@ -214,7 +214,7 @@ struct DictationUndoAndWebEditorTests {
     func fallbackUndoUnconfirmed() async throws {
         let adapter = UndoFakeAdapter(text: "Dear Anna, ", selection: NSRange(location: 11, length: 0), app: .notes)
         let service = makeService(adapter)
-        _ = await service.deliver("see you soon", to: try readyFallbackTarget(service), deliveryID: UUID())
+        _ = await service.deliver("see you soon", to: try await readyFallbackTarget(service), deliveryID: UUID())
         adapter.undoShortcutHasEffect = false
         let receipt = await service.undoLastInsertion()
         #expect(receipt.outcome == .uncertain)
@@ -226,7 +226,7 @@ struct DictationUndoAndWebEditorTests {
     func fallbackUndoNeedsEventAccess() async throws {
         let adapter = UndoFakeAdapter(text: "Dear Anna, ", selection: NSRange(location: 11, length: 0), app: .notes)
         let service = makeService(adapter)
-        _ = await service.deliver("see you soon", to: try readyFallbackTarget(service), deliveryID: UUID())
+        _ = await service.deliver("see you soon", to: try await readyFallbackTarget(service), deliveryID: UUID())
         adapter.canPostPasteEvents = false
         #expect(await service.undoLastInsertion().outcome == .refused)
         #expect(adapter.undoShortcuts == 0)
@@ -320,25 +320,25 @@ struct DictationUndoAndWebEditorTests {
     }
 
     @Test("Mail's compose body is captured as a paste destination with a readable caret")
-    func mailComposeBodyIsCaptured() throws {
+    func mailComposeBodyIsCaptured() async throws {
         let adapter = UndoFakeAdapter(text: "", selection: NSRange(location: 0, length: 0), app: .mail)
         adapter.fieldMetadata = DictationFieldMetadata(processIdentifier: 77, role: "AXWebArea", subrole: nil,
             isEnabled: true, isProtected: false, selectedTextIsSettable: false, valueIsSettable: false,
             selectionRangeIsSettable: true, isMarkedEditable: true, hasWebAreaAncestor: true)
-        let target = try readyFallbackTarget(makeService(adapter))
+        let target = try await readyFallbackTarget(makeService(adapter))
         #expect(target.strategy == .pasteFallback)
         #expect(target.descriptor.bundleIdentifier == "com.apple.mail")
         #expect(adapter.snapshotReads == 0, "A web editor is never read for text.")
     }
 
     @Test("A web editor without a readable caret stays Copy-only")
-    func webEditorNeedsCaret() {
+    func webEditorNeedsCaret() async {
         let adapter = UndoFakeAdapter(text: "", selection: NSRange(location: 0, length: 0), app: .mail)
         adapter.fieldMetadata = DictationFieldMetadata(processIdentifier: 77, role: "AXWebArea", subrole: nil,
             isEnabled: true, isProtected: false, selectedTextIsSettable: false, valueIsSettable: false,
             selectionRangeIsSettable: true, isMarkedEditable: true, hasWebAreaAncestor: true)
         adapter.selectionIsReadable = false
-        guard case .unavailable(let failure) = makeService(adapter).captureTarget(pasteIntoOtherApps: true) else {
+        guard case .unavailable(let failure) = await makeService(adapter).captureTarget(pasteIntoOtherApps: true) else {
             Issue.record("A web editor with no readable caret must not become a destination.")
             return
         }
@@ -346,31 +346,31 @@ struct DictationUndoAndWebEditorTests {
     }
 
     @Test("A secure field, terminal input or terminal app is refused even when it looks like an editor")
-    func webEditorNeverOverridesSafetyRules() {
+    func webEditorNeverOverridesSafetyRules() async {
         let editor = DictationFieldMetadata(processIdentifier: 77, role: "AXWebArea", subrole: nil, isEnabled: true,
             isProtected: false, selectedTextIsSettable: false, valueIsSettable: false,
             selectionRangeIsSettable: true, isMarkedEditable: true, hasWebAreaAncestor: true)
-        func failure(_ adapter: UndoFakeAdapter) -> DictationCaptureFailure? {
-            guard case .unavailable(let failure) = makeService(adapter).captureTarget(pasteIntoOtherApps: true) else { return nil }
+        func failure(_ adapter: UndoFakeAdapter) async -> DictationCaptureFailure? {
+            guard case .unavailable(let failure) = await makeService(adapter).captureTarget(pasteIntoOtherApps: true) else { return nil }
             return failure
         }
         let secure = UndoFakeAdapter(text: "", selection: NSRange(location: 0, length: 0), app: .mail)
         secure.fieldMetadata = editor
         secure.fieldMetadata.hasSecureLabel = true
-        #expect(failure(secure) == .secureField)
+        #expect(await failure(secure) == .secureField)
         let terminalInput = UndoFakeAdapter(text: "", selection: NSRange(location: 0, length: 0), app: .mail)
         terminalInput.fieldMetadata = editor
         terminalInput.fieldMetadata.isTerminalInput = true
-        #expect(failure(terminalInput) == .copyOnlyApplication)
+        #expect(await failure(terminalInput) == .copyOnlyApplication)
         let terminal = UndoFakeAdapter(text: "", selection: NSRange(location: 0, length: 0), app: .mail)
         terminal.fieldMetadata = editor
         terminal.app.bundleIdentifier = "com.apple.Terminal"
-        #expect(failure(terminal) == .copyOnlyApplication)
+        #expect(await failure(terminal) == .copyOnlyApplication)
         #expect(terminal.focusReads == 0)
         let blocked = UndoFakeAdapter(text: "", selection: NSRange(location: 0, length: 0), app: .mail)
         blocked.fieldMetadata = editor
         blocked.app.bundleIdentifier = "com.1password.1password"
-        #expect(failure(blocked) == .excludedApplication)
+        #expect(await failure(blocked) == .excludedApplication)
         #expect(blocked.focusReads == 0)
     }
 
@@ -381,13 +381,13 @@ struct DictationUndoAndWebEditorTests {
             isEnabled: true, isProtected: false, selectedTextIsSettable: false, valueIsSettable: false,
             selectionRangeIsSettable: true, isMarkedEditable: true, hasWebAreaAncestor: true)
         let service = makeService(adapter)
-        let moved = try readyFallbackTarget(service)
+        let moved = try await readyFallbackTarget(service)
         adapter.selection = NSRange(location: 0, length: 0)
         let refused = await service.deliver("Anna", to: moved, deliveryID: UUID())
         #expect(refused.outcome == .targetChanged)
         #expect(adapter.text == "Hi ")
         adapter.selection = NSRange(location: 3, length: 0)
-        let delivered = await service.deliver("Anna", to: try readyFallbackTarget(service), deliveryID: UUID())
+        let delivered = await service.deliver("Anna", to: try await readyFallbackTarget(service), deliveryID: UUID())
         #expect(delivered.outcome == .pasted)
         #expect(adapter.text == "Hi Anna")
         #expect(await service.undoLastInsertion().outcome == .undone)
@@ -402,13 +402,13 @@ struct DictationUndoAndWebEditorTests {
                                               pollInterval: .milliseconds(5)))
     }
 
-    private func readyTarget(_ service: DictationDeliveryService) throws -> DictationCapturedTarget {
-        guard case .ready(let target) = service.captureTarget() else { throw UndoTestError.captureFailed }
+    private func readyTarget(_ service: DictationDeliveryService) async throws -> DictationCapturedTarget {
+        guard case .ready(let target) = await service.captureTarget() else { throw UndoTestError.captureFailed }
         return target
     }
 
-    private func readyFallbackTarget(_ service: DictationDeliveryService) throws -> DictationCapturedTarget {
-        guard case .ready(let target) = service.captureTarget(pasteIntoOtherApps: true) else { throw UndoTestError.captureFailed }
+    private func readyFallbackTarget(_ service: DictationDeliveryService) async throws -> DictationCapturedTarget {
+        guard case .ready(let target) = await service.captureTarget(pasteIntoOtherApps: true) else { throw UndoTestError.captureFailed }
         return target
     }
 }
@@ -518,7 +518,8 @@ private final class UndoFakeAdapter: DictationDeliveryAdapter {
 private final class UndoFakePasteOperation: DictationPasteOperation {
     private let action: () -> Void
     private var performed = false
-    private(set) var stagedTextWasRead = false
+    private(set) var stagedTextWasMaterialized = false
+    let ownsStagedText = true
 
     init(action: @escaping () -> Void) { self.action = action }
 
@@ -526,7 +527,7 @@ private final class UndoFakePasteOperation: DictationPasteOperation {
         guard !performed else { return false }
         performed = true
         action()
-        stagedTextWasRead = true
+        stagedTextWasMaterialized = true
         return true
     }
 

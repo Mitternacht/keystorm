@@ -62,6 +62,21 @@ struct TranscriptionWindowTests {
         #expect(!window.hasRightContext)
     }
 
+    @Test func `Short dictation can share one decode across adjacent untranscribed segments`() {
+        let short = adjacentSegments(count: 2, frames: 240_000)
+        #expect(WorkspaceModel.shortDictationWindow(short, pending: short) == short)
+        #expect(WorkspaceModel.shortDictationWindow(short, pending: [short[1]]) == nil)
+        let atLimit = adjacentSegments(count: 3, frames: 240_000)
+        #expect(WorkspaceModel.shortDictationWindow(atLimit, pending: atLimit) == nil)
+
+        var interrupted = short
+        interrupted[1].intervalID = UUID()
+        #expect(WorkspaceModel.shortDictationWindow(interrupted, pending: interrupted) == nil)
+        interrupted = short
+        interrupted[1].startTime += 0.02
+        #expect(WorkspaceModel.shortDictationWindow(interrupted, pending: interrupted) == nil)
+    }
+
     private func adjacentSegments(count: Int, frames: Int64) -> [AudioSegment] {
         let interval = UUID()
         var result: [AudioSegment] = []

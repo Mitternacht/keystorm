@@ -378,10 +378,10 @@ final class AudioCapture {
     }
     #endif
 
-    func liveWindow(after sequence: Int64) async -> LiveAudioWindow? {
+    func liveWindow(after sequence: Int64, minimumSamples: Int = 12_800) async -> LiveAudioWindow? {
         guard isRecording, let liveBuffer else { return nil }
         let token = generation
-        let window = await liveBuffer.snapshot(after: sequence)
+        let window = await liveBuffer.snapshot(after: sequence, minimumSamples: minimumSamples)
         guard isRecording, generation == token, self.liveBuffer === liveBuffer else { return nil }
         return window
     }
@@ -425,6 +425,8 @@ final class AudioCapture {
 }
 
 struct CaptureTimestamp: Sendable {
+    /// A retained microphone buffer delivered in the one-time handoff before live capture.
+    var isPreroll = false
     var sampleTime: Int64?
     var hostTime: UInt64?
 

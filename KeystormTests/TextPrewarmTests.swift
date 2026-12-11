@@ -127,6 +127,8 @@ struct WorkspaceTextPrewarmTests {
         let prewarm = Task { await model.prewarmTextModel() }
         await waitUntil { await probe.isWaiting }
         #expect(model.isBusy)
+        #expect(model.canDecodePreview(isDictation: true))
+        #expect(!model.canDecodePreview(isDictation: false))
         // A second request while the lane is busy neither loads again nor reports an error.
         #expect(await model.prewarmTextModel() == nil)
         #expect(model.error == nil)
@@ -141,6 +143,8 @@ struct WorkspaceTextPrewarmTests {
         #expect(run.outcome == .loaded)
         #expect(await !probe.observedCancellation)
         #expect(!model.isBusy)
+        #expect(model.canDecodePreview(isDictation: true))
+        #expect(model.canDecodePreview(isDictation: false))
         #expect(model.performanceSummaries.first { $0.kind == TextPrewarmPolicy.finishJoinMetricKind } != nil)
         #expect(await model.joinModelWorkBeforeFinish(limit: .milliseconds(10)))
         await model.stopForTermination()
@@ -164,6 +168,27 @@ struct WorkspaceTextPrewarmTests {
         #expect(!model.isBusy)
         #expect(model.performanceSummaries.first { $0.kind == TextPrewarmPolicy.metricKind } == nil)
         #expect(await model.prewarmTextModel() == nil)
+    }
+
+    @Test("Finish gives speech preparation its model-load budget instead of its decode budget")
+    func finishWaitsForSpeechPreparation() async {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = WorkspaceModel(root: root)
+        let (entered, signalEntered) = AsyncStream<Void>.makeStream()
+        let preparing = Task {
+            await model.performWork("Preparing speech", kind: .speechPreparation) {
+                signalEntered.yield(())
+                try await Task.sleep(for: .milliseconds(50))
+                try Task.checkCancellation()
+            }
+        }
+        var preparation = entered.makeAsyncIterator()
+        _ = await preparation.next()
+        #expect(await model.joinModelWorkBeforeFinish(limit: .seconds(2), speechLimit: .zero))
+        await preparing.value
+        #expect(!model.isBusy)
+        #expect(model.error == nil)
     }
 
     @Test("Dictation starts capture while an earlier prewarm remains blocked",

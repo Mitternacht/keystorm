@@ -1,10 +1,136 @@
-import Foundation
+import AppKit
 import Testing
 @testable import Keystorm
 
 @MainActor
 @Suite(.serialized, .timeLimit(.minutes(1)))
 struct DictationInteractionTests {
+    @Test("The dictation shortcut hides its nonactivating panel while Finish is pending")
+    func shortcutDismissesThePanel() async throws {
+        var workspaceRequests = 0
+        let rig = InteractionRig(showWorkspace: { workspaceRequests += 1 })
+        let hud = try #require(rig.controller.dictationHUD)
+        rig.controller.shortcuts.onDictationCommand?(.start)
+        await rig.flow.waitUntilSettled()
+        for _ in 0..<100 where hud.panel?.isVisible != true { try await Task.sleep(for: .milliseconds(10)) }
+        let panel = try #require(hud.panel)
+        #expect(panel.isVisible)
+        #expect(!panel.canBecomeKey && !panel.canBecomeMain)
+        #expect(panel.styleMask.contains(.nonactivatingPanel))
+        let visible = try #require(panel.screen).visibleFrame
+        panel.setFrameOrigin(NSPoint(x: visible.midX - panel.frame.width / 2,
+                                     y: visible.midY - panel.frame.height / 2))
+        rig.backend.suspended = [.complete]
+        let requested = ContinuousClock.now
+        rig.controller.shortcuts.onDictationCommand?(.finish)
+        await rig.backend.waitFor(.complete)
+        for _ in 0..<100 where panel.isVisible { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!panel.isVisible)
+        let recordingHidden = ContinuousClock.now
+        func visibleCue() -> NSPanel? {
+            hud.processingPanel?.isVisible == true ? hud.processingPanel : nil
+        }
+        for _ in 0..<100 where visibleCue() == nil { try await Task.sleep(for: .milliseconds(10)) }
+        let cue = visibleCue()
+        let cueShown = ContinuousClock.now
+        #expect(cue != nil)
+        if let cue {
+            #expect(!cue.canBecomeKey && !cue.canBecomeMain && cue.ignoresMouseEvents)
+            #expect(cue.styleMask.contains(.nonactivatingPanel))
+            #expect(cue.frame.width < 60 && cue.frame.height < 60)
+            #expect(abs(cue.frame.midX - panel.frame.midX) < 2)
+            #expect(abs(cue.frame.midY - panel.frame.midY) < 2)
+        }
+        #expect(!rig.workspace.isLivePreviewVisible())
+        // The same compact panel stays up for sustained work, after the compositor has presented it.
+        try await Task.sleep(for: .milliseconds(350))
+        #expect(visibleCue() === cue && !panel.isVisible)
+        let completionReleased = ContinuousClock.now
+        rig.backend.release(.complete)
+        await rig.flow.waitUntilSettled()
+        for _ in 0..<100 where visibleCue() != nil { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(rig.flow.state == .ready)
+        #expect(visibleCue() == nil)
+        func milliseconds(_ duration: Duration) -> Double {
+            let time = duration.components
+            return Double(time.seconds) * 1_000 + Double(time.attoseconds) / 1e15
+        }
+        let timing = [
+            "finishToRecordingPanelHiddenMs": milliseconds(requested.duration(to: recordingHidden)),
+            "finishToProcessingCueVisibleMs": milliseconds(requested.duration(to: cueShown)),
+            "releaseToProcessingCueHiddenMs": milliseconds(completionReleased.duration(to: .now))
+        ]
+        Attachment.record(try JSONEncoder().encode(timing), named: "dictation-cue-timing.json")
+        #expect(!panel.isVisible)
+        #expect(workspaceRequests == 0)
+        await rig.close()
+    }
+
+    @Test("A Finish queued while opening the microphone owns a cue until cancelled")
+    func earlyFinishAndCancelCue() async throws {
+        let rig = InteractionRig()
+        let hud = try #require(rig.controller.dictationHUD)
+        func cueIsVisible() -> Bool { hud.processingPanel?.isVisible == true }
+        rig.backend.suspended = [.begin, .complete]
+        rig.controller.shortcuts.onDictationCommand?(.start)
+        await rig.backend.waitFor(.begin)
+        for _ in 0..<100 where !cueIsVisible() { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(cueIsVisible())
+        #expect(hud.panel?.isVisible != true)
+        let opening = rig.flow.processingCueID
+        rig.controller.shortcuts.onDictationCommand?(.finish)
+        rig.backend.release(.begin)
+        await rig.backend.waitFor(.complete)
+        for _ in 0..<100 where !cueIsVisible() { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(cueIsVisible())
+        #expect(rig.flow.processingCueID != nil && rig.flow.processingCueID != opening)
+        rig.flow.cancel()
+        #expect(rig.flow.processingCueID == nil)
+        for _ in 0..<100 where cueIsVisible() { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!cueIsVisible())
+        await rig.close()
+    }
+
+    @Test("An interrupted Finish drops its cue while the speech worker drains")
+    func interruptedFinishClearsCue() async throws {
+        let rig = InteractionRig()
+        await rig.prepare(.processing)
+        #expect(rig.flow.processingCueID != nil)
+        rig.flow.reconcileCaptureStatus(.interrupted("Microphone disconnected."))
+        #expect(rig.flow.processingCueID == nil)
+        #expect(rig.flow.state == .processing)
+        await rig.close()
+    }
+
+    @Test("A failed history write after Cancel keeps the stopped microphone panel closed")
+    func stoppedCaptureWithSaveFailure() async {
+        let rig = InteractionRig()
+        await rig.prepare(.recording)
+        rig.backend.rejectCancellationSave = true
+        rig.flow.cancel()
+        await rig.flow.waitUntilSettled()
+        #expect(rig.flow.state == .failed)
+        #expect(!rig.flow.wantsRecordingHUD)
+        #expect(rig.flow.processingCueID == nil)
+        await rig.close()
+    }
+
+    @Test("A fast Finish cannot reveal a late cue over the next recording")
+    func fastFinishThenRestart() async throws {
+        let rig = InteractionRig()
+        let hud = try #require(rig.controller.dictationHUD)
+        await rig.prepare(.recording)
+        rig.flow.finish()
+        await rig.flow.waitUntilSettled()
+        #expect(rig.flow.processingCueID == nil)
+        rig.flow.toggle()
+        await rig.flow.waitUntilSettled()
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(rig.flow.state == .recording)
+        #expect(hud.processingPanel?.isVisible != true)
+        await rig.close()
+    }
+
     @Test("Legacy capture actions cannot change an active dictation", arguments: [
         DictationFlowState.starting, .recording, .paused, .processing
     ])
@@ -209,6 +335,7 @@ private final class InteractionDictationBackend: DictationRecordingBackend {
     let handle = DictationRecordingHandle(sessionID: UUID(), takeID: UUID())
     var suspended: Set<Stage> = []
     var rejectBegin = false
+    var rejectCancellationSave = false
     private var entered: Set<Stage> = []
     private var gates: [Stage: CheckedContinuation<Void, Never>] = [:]
     private var waiters: [Stage: [CheckedContinuation<Void, Never>]] = [:]
@@ -231,7 +358,9 @@ private final class InteractionDictationBackend: DictationRecordingBackend {
         throw Failure.busy
     }
     func dictationSave(_ handle: DictationRecordingHandle, state: DictationRecordingState,
-                       revision: DictationTextRevision?, delivery: DictationDelivery?, failure: String?) async throws {}
+                       revision: DictationTextRevision?, delivery: DictationDelivery?, failure: String?) async throws {
+        if state == .cancelled && rejectCancellationSave { throw Failure.busy }
+    }
     func waitFor(_ stage: Stage) async {
         if entered.contains(stage) { return }
         await withCheckedContinuation { waiters[stage, default: []].append($0) }
@@ -258,14 +387,14 @@ private struct InteractionRig {
     let backend = InteractionDictationBackend()
     let flow: DictationCoordinator
     let controller = AppInteractionController()
-    init() {
+    init(showWorkspace: @escaping @MainActor @Sendable () -> Void = {}) {
         workspace = WorkspaceModel(root: FileManager.default.temporaryDirectory
             .appendingPathComponent("Keystorm-Interaction-" + UUID().uuidString))
         flow = DictationCoordinator(backend: backend,
             delivery: DictationDeliveryService(adapter: InteractionUntrustedAdapter()))
         // Keeps the user's clipboard untouched; Copy when not inserted is covered in DictationCoordinatorTests.
         flow.preferences.copyWhenNotInserted = false
-        controller.configure(workspace: workspace, showWorkspace: {}, dictation: flow,
+        controller.configure(workspace: workspace, showWorkspace: showWorkspace, dictation: flow,
                              legacyRecording: legacy, startShortcuts: false)
     }
     func prepare(_ state: DictationFlowState) async {

@@ -27,8 +27,12 @@ nonisolated enum TextPrewarmPolicy {
     /// The 2026-10-19 residency run measured about 1.6 s to load and 0.8 s for grammar
     /// resources. A stuck warm-up ends the worker long before the transform's own limit.
     static let workerTimeoutSeconds: UInt64 = 60
-    /// Finish joins in-flight speech or prewarm work for at most this long, then cancels it as before.
-    static let finishJoinLimit: Duration = .seconds(8)
+    /// Finish joins in-flight speech or prewarm work for at most this long, then cancels it. A healthy load takes
+    /// about 2 s; one that re-verifies 3 GB of weights or meets memory pressure can pass 8 s, and cancelling it only
+    /// starts the same load again from zero. The prewarm's own 60 s worker limit still ends a stuck load.
+    static let finishJoinLimit: Duration = .seconds(20)
+    /// Speech work Finish joins is short by nature; past this something is wrong, so it is cancelled sooner.
+    static let finishSpeechJoinLimit: Duration = .seconds(8)
 
     /// Only a Finish that runs the text model benefits. Verbatim never loads it.
     static func warmsText(for mode: DictationQuickMode, textModelInstalled: Bool) -> Bool {
@@ -91,8 +95,8 @@ final class TextPrewarmController {
     }
 }
 
-/// Waits for model work already in flight without cancelling it. Cancelling an in-flight
-/// worker request ends the worker process and every resident model, so Finish joins first.
+/// Waits for model work already in flight without cancelling it. A cancelled worker request keeps running in the
+/// worker until it ends or its grace runs out (then the worker and every resident model go), so Finish joins first.
 @MainActor
 enum ModelWorkJoin {
     /// Returns true when `task` finished within `limit`. Otherwise the task keeps running.

@@ -16,6 +16,8 @@ struct LiveAudioBufferTests {
             _ = await preview.diagnostics()
         }
         #expect(await preview.snapshot(after: 0) == nil)
+        let opening = try #require(await preview.snapshot(after: 0, minimumSamples: 4_800))
+        #expect(opening.samples.count == 11_200)
         for index in 7..<10 {
             preview.enqueue(buffer, timestamp: timestamp(frame: 96_000 + Int64(index * 1_600), rate: 16_000))
             _ = await preview.diagnostics()
@@ -115,6 +117,29 @@ struct LiveAudioBufferTests {
         #expect(closed.isClosed)
         #expect(closed.retainedSamples == 0)
         #expect(await preview.snapshot(after: 0) == nil)
+    }
+
+    @Test func replayBurstLeavesRoomForTheFirstLivePacket() async throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let queue = DispatchQueue(label: "Keystorm.test.preroll-handoff")
+        let preview = LiveAudioBuffer(format: format, intervalID: UUID(), processingQueue: queue)
+        defer { preview.close() }
+        let held = try samples(format: format, frames: 1_600, values: [0.25])
+        let live = try samples(format: format, frames: 1_600, values: [0.75])
+        queue.suspend()
+        for index in 0..<40 {
+            var time = timestamp(frame: Int64(index * 1_600), rate: 16_000)
+            time.isPreroll = true
+            preview.enqueue(held, timestamp: time)
+        }
+        preview.enqueue(live, timestamp: timestamp(frame: 64_000, rate: 16_000))
+        queue.resume()
+        let window = try #require(await preview.snapshot(after: 0))
+        #expect(window.samples.first == 0.25)
+        #expect(window.samples.last == 0.75)
+        #expect(window.startTime == 0)
+        #expect(window.samples.count == 65_600)
+        #expect(window.droppedBuffers == 0)
     }
 
     @Test func previewOverflowCannotDropDurableWriterAudioAndRecoveryDoesNotSplice() async throws {

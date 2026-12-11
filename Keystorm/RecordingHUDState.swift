@@ -40,12 +40,12 @@ struct RecordingHUDSession {
     // Sample-derived adjacent ranges may differ by floating-point rounding.
     private static let timingTolerance = 0.001
 
-    init(sessionID: UUID, intervalID: UUID, title: String, hasSpeechModel: Bool, takeID: UUID? = nil) {
+    init(sessionID: UUID, intervalID: UUID, title: String, hasSpeechModel: Bool, takeID: UUID? = nil, isDictation: Bool = false) {
         self.sessionID = sessionID
         self.intervalID = intervalID
         self.takeID = takeID
         self.hasSpeechModel = hasSpeechModel
-        snapshot = RecordingHUDSnapshot(isRecording: true, title: Self.bounded(title).text,
+        snapshot = RecordingHUDSnapshot(isRecording: true, isDictation: isDictation, title: Self.bounded(title).text,
             transcript: "", status: hasSpeechModel ? "Recording · listening…" : "Recording audio · speech model not installed",
             elapsed: "0:00")
     }
@@ -181,8 +181,13 @@ struct RecordingHUDSession {
             return
         }
         guard let words = preview.words else {
-            // Showing this bounded window by itself avoids fabricated timing and duplicated text.
-            snapshot.transcript = preview.text
+            // A disjoint window can follow saved text even when the recognizer supplied no word times.
+            if let lastEnd = entries.map(\.end).max(), preview.start >= lastEnd + Self.timingTolerance {
+                let joined = [stable, preview.text].filter { !$0.isEmpty }.joined(separator: "\n\n")
+                snapshot.transcript = Self.bounded(joined, alreadyTruncated: stableIsTruncated).text
+            } else {
+                snapshot.transcript = preview.text
+            }
             hasVisiblePreview = !preview.text.isEmpty
             return
         }

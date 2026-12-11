@@ -234,6 +234,22 @@ struct DictationHistoryDeletionTests {
 
     // MARK: Workspace
 
+    @Test func `Discarding an accidental take deletes it even while its recording still says Recording`() async throws {
+        try await withWorkspace(sessions: { [$0.session(text: "Oops", state: .recording)] }) { _, model, sessions, store in
+            // Selected and loaded, like a take that was just cancelled. An ordinary delete leaves a recording that
+            // still says Recording alone.
+            try await model.selectHistoryRecording(handle(sessions[0]))
+            let plain = await model.deleteDictationSessions([sessions[0].id])
+            #expect(plain.deleted == 0 && plain.skippedInUse == 1)
+            // The accidental-start discard marks it cancelled first, then deletes it.
+            let discarded = await model.dictationDiscard(sessionID: sessions[0].id)
+            #expect(discarded)
+            let stillStored = try await store.containsSession(sessions[0].id)
+            #expect(!stillStored)
+            #expect(model.dictationHistoryEntries.isEmpty)
+        }
+    }
+
     @Test("Workspace deletion skips what is in use, forgets what it deleted and keeps everything else")
     func workspaceDeletionIsSafe() async throws {
         try await withWorkspace(sessions: { fixture in
@@ -273,6 +289,18 @@ struct DictationHistoryDeletionTests {
             #expect(model.dictationHistoryEntries.isEmpty)
             #expect(try await store.dictationSessionIDs().isEmpty)
             #expect(try await store.prepareLazyStartup().totalSessionCount == 0)
+        }
+    }
+
+    @Test("A cancelled Start removes only an empty take and keeps audio even before publication", arguments: [false, true])
+    func cancelledStartKeepsAudioThatHasNotReachedTheCatalog(_ hasAudio: Bool) async throws {
+        try await withWorkspace(sessions: { [$0.session(text: "Cancelled start", state: .cancelled)] }) { fixture, model, sessions, store in
+            var snapshot = sessions[0]
+            try await model.selectHistoryRecording(handle(snapshot))
+            let segment = hasAudio ? try await fixture.addAudio(to: &snapshot, store: store) : nil
+            await model.discardCancelledStartWithoutAudio(sessionID: snapshot.id)
+            #expect(try await store.containsSession(snapshot.id) == hasAudio)
+            if let segment { #expect(FileManager.default.fileExists(atPath: try await store.audioURL(for: segment, in: snapshot.id).path)) }
         }
     }
 

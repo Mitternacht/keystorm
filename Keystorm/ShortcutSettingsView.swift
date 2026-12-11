@@ -133,7 +133,7 @@ private struct ShortcutSettingsRow: View {
                         }, onModifierKey: modifierCapture, onCancel: { capturingAction = nil })
                     }
                 } else {
-                    // The idle keycap is a standard bordered button; only the recorder takes the glass treatment.
+                    // Keep the idle keycap consistent with the surrounding form controls.
                     Button(manager.shortcut(for: action)?.displayName ?? "Assign shortcut…") {
                         error = nil; capturingAction = action
                     }
@@ -194,9 +194,7 @@ private struct ShortcutSettingsRow: View {
     }
 }
 
-/// The "listening" state of a shortcut field: accent-tinted glass with a pulsing keyboard symbol, plus a solid
-/// accent outline so the state still reads when Reduce Transparency or Increase Contrast make glass opaque.
-/// Not interactive glass: the field receives key presses, not pointer taps.
+/// The focused shortcut field keeps its accent outline when motion is reduced.
 private struct ShortcutRecorderChrome<Content: View>: View {
     private let content: Content
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -212,7 +210,7 @@ private struct ShortcutRecorderChrome<Content: View>: View {
             content
         }
         .padding(.leading, 10)
-        .glassEffect(.regular.tint(Color.accentColor.opacity(0.3)), in: .rect(cornerRadius: 10))
+        .background(.background, in: .rect(cornerRadius: 10))
         .overlay {
             RoundedRectangle(cornerRadius: 10)
                 .strokeBorder(Color.accentColor, lineWidth: 2)

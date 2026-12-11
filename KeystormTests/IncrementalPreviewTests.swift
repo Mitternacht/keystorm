@@ -339,14 +339,99 @@ struct IncrementalPreviewTests {
         }
     }
 
+    @Test("A dictation overlap can move across its previous boundary when the timed words agree",
+          arguments: ["may", "might", "may may"])
+    func dictationAnchor(_ response: String) {
+        var preview = IncrementalPreviewTranscript(isDictation: true)
+        let first = preview.plan(for: window(start: 0, end: 2.45, sequence: 1))
+        _ = preview.accept(text: "keep May earlier", words: [
+            word("keep", 0.1, 0.3), word("May", 1.7, 1.9), word("earlier", 2.2, 2.4)
+        ], plan: first)
+        let plan = preview.plan(for: window(start: 0, end: 2.65, sequence: 2))
+        let start = plan.window.startTime
+        var words = [word(response == "might" ? "might" : "may", 1.82 - start, 2.08 - start)]
+        if response == "may may" { words.append(word("may", 1.94 - start, 2.14 - start)) }
+        words.append(word("again", 2.3 - start, 2.6 - start))
+        let result = preview.accept(text: response + " again", words: words, plan: plan)
+        #expect(result?.text == (response == "may" ? "keep May again" : nil))
+    }
+
+    @Test("The first dictation preview includes the opening even if recognition starts late")
+    func delayedFirstDictationPreview() {
+        let preview = IncrementalPreviewTranscript(isDictation: true)
+        let first = preview.plan(for: window(start: 0, end: 4, sequence: 1))
+        #expect(first.window.startTime == 0)
+    }
+
+    @Test("A delayed dictation update retains earlier words through a pause")
+    func dictationAcrossSilence() throws {
+        var preview = IncrementalPreviewTranscript(isDictation: true)
+        let first = preview.plan(for: window(start: 0, end: 3, sequence: 1))
+        _ = preview.accept(text: "first words", words: [
+            word("first", 0.1, 0.3), word("words", 0.5, 0.8)
+        ], plan: first)
+        let next = preview.plan(for: window(start: 0, end: 4.8, sequence: 2, sample: 0))
+        #expect(next.window.startTime <= 3 && next.window.startTime >= 2.5)
+        #expect(preview.accept(text: "", words: [], plan: next)?.text == "first words")
+        let third = preview.plan(for: window(start: 0, end: 6.4, sequence: 3))
+        #expect(preview.accept(text: "again", words: [word("again", 5.8 - third.window.startTime, 6.1 - third.window.startTime)], plan: third)?.text == "first words again")
+    }
+
+    @Test("An empty recognition of audible input rechecks the missed words")
+    func dictationEmptyDuringSpeech() throws {
+        var preview = IncrementalPreviewTranscript(isDictation: true)
+        let first = preview.plan(for: window(start: 0, end: 3, sequence: 1))
+        _ = preview.accept(text: "first", words: [word("first", 0.1, 0.4)], plan: first)
+        let clipped = preview.plan(for: window(start: 0, end: 4.8, sequence: 2))
+        #expect(clipped.window.startTime > 0)
+        #expect(preview.accept(text: "", words: [], plan: clipped) == nil)
+        let retry = preview.plan(for: window(start: 0, end: 5.2, sequence: 3))
+        #expect(retry.window.startTime == 0)
+        let retried = preview.accept(text: "first missed", words: [
+            word("first", 0.1, 0.4), word("missed", 4.1, 4.5)
+        ], plan: retry)
+        let recovered = try #require(retried)
+        #expect(recovered.text == "first missed")
+    }
+
+    @Test("An early shifted anchor cannot create an out-of-order word sequence")
+    func dictationShiftedAnchor() {
+        var preview = IncrementalPreviewTranscript(isDictation: true)
+        let first = preview.plan(for: window(start: 0, end: 2, sequence: 1))
+        _ = preview.accept(text: "keep May", words: [
+            word("keep", 0.1, 0.3), word("May", 1.2, 1.45)
+        ], plan: first)
+        let next = preview.plan(for: window(start: 0, end: 2.3, sequence: 2))
+        let start = next.window.startTime
+        let words = [word("may", 1.05 - start, 1.35 - start), word("again", 1.12 - start, 1.55 - start)]
+        #expect(preview.accept(text: "may again", words: words, plan: next) == nil)
+    }
+
+    @Test("Rolling dictation keeps spoken words until saved transcription can replace them")
+    func dictationBeyondRing() throws {
+        var preview = IncrementalPreviewTranscript(isDictation: true)
+        let initial = preview.plan(for: window(start: 0, end: 12, sequence: 1))
+        _ = preview.accept(text: "opening last", words: [
+            word("opening", 0.1, 0.4), word("last", 11.6, 11.9)
+        ], plan: initial)
+        let next = preview.plan(for: window(start: 0.8, end: 12.8, sequence: 2))
+        let start = next.window.startTime
+        let merged = preview.accept(text: "last word", words: [
+            word("last", 11.6 - start, 11.9 - start), word("word", 12.1 - start, 12.6 - start)
+        ], plan: next)
+        let result = try #require(merged)
+        #expect(result.text == "opening last word")
+        #expect(abs(result.startTime + result.words[0].startTime - 0.1) < 0.001)
+    }
+
     private enum PreviewAttemptFailure: Error { case expected }
 
     private func window(start: Double, end: Double, sequence: Int64,
-                        discontinuities: Int64 = 0,
+                        discontinuities: Int64 = 0, sample: Float = 0.1,
                         intervalID: UUID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!) -> LiveAudioWindow {
         LiveAudioWindow(intervalID: intervalID,
             sequence: sequence, startTime: start, endTime: end,
-            samples: Array(repeating: 0.1, count: Int((end - start) * 16_000)),
+            samples: Array(repeating: sample, count: Int((end - start) * 16_000)),
             droppedBuffers: 0, discontinuityCount: discontinuities, bufferIssue: nil)
     }
 

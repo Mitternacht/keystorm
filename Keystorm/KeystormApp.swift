@@ -9,7 +9,8 @@ struct KeystormApp: App {
 
     init() {
         let root = Self.testRoot
-        let workspace = WorkspaceModel(root: root)
+        // Hosted unit tests never turn the microphone on at a shortcut.
+        let workspace = WorkspaceModel(root: root, microphonePreroll: Self.isHostedUnitTest ? nil : MicrophonePreroll())
         let interactions = AppInteractionController()
         let onboarding = OnboardingModel(models: workspace,
             permissions: SystemOnboardingPermissions(), settings: interactions, defaults: .standard,
@@ -38,8 +39,8 @@ struct KeystormApp: App {
     }
 
     /// Read once at launch. A menu-bar app opens no window by itself; setup opens when it is needed.
-    private static let presentsWorkspaceAtLaunch = !isHostedUnitTest && AppPresentation.presentsWorkspaceAtLaunch(
-        showInDock: AppPresentationPreferences().resolvedShowInDock(), isolatedRun: isIsolatedRun)
+    private static let presentsWorkspaceAtLaunch = AppPresentation.presentsWorkspaceAtLaunch(
+        isolatedRun: isIsolatedRun, hostedUnitTest: isHostedUnitTest)
 
     /// Isolated UI validation and hosted unit tests must not open the setup window by themselves.
     private static func allowsAutomaticOnboarding(testRoot: URL?) -> Bool {
@@ -106,7 +107,7 @@ struct KeystormApp: App {
         // Title and toolbar share one glass bar over the sidebar and content, the Mac-native shape.
         .windowToolbarStyle(.unified)
         .defaultLaunchBehavior(Self.presentsWorkspaceAtLaunch ? .presented : .suppressed)
-        // In menu-bar mode a window left open at the last quit must not come back by itself at launch.
+        // A recording shortcut must work after relaunch without restoring a workspace over the destination.
         .restorationBehavior(Self.presentsWorkspaceAtLaunch ? .automatic : .disabled)
         .commands {
             CommandGroup(replacing: .newItem) {

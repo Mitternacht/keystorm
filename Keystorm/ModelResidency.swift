@@ -31,7 +31,7 @@ nonisolated enum ModelResidencyPolicy: String, Codable, CaseIterable, Identifiab
     var detail: LocalizedStringResource {
         switch self {
         case .always: "Keep the speech and text models in memory until your Mac needs the memory back. Fastest, but it holds several gigabytes while Keystorm runs."
-        case .fifteenMinutes: "Keep the models in memory for 15 minutes after you last dictated. A good balance between speed and memory."
+        case .fifteenMinutes: "Keep the text model in memory for 15 minutes after you last dictated. The small speech model stays loaded. A good balance between speed and memory."
         case .untilIdle: "Unload the models 30 seconds after you stop dictating. Frees memory sooner; the next dictation loads them again."
         }
     }

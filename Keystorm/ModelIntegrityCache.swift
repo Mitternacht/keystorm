@@ -87,7 +87,11 @@ nonisolated struct ModelIntegrityStore: Sendable {
         guard identities.count == expectedSHA256.count, !identities.isEmpty else { return }
         let fresh = zip(identities, expectedSHA256).map { ModelIntegrityRecord(identity: $0, sha256: $1) }
         let replaced = Set(fresh.map(\.identity.path))
-        var records = load().filter { !replaced.contains($0.identity.path) }
+        // Records of files that no longer exist (test copies under /tmp, an older install) are dropped, so they
+        // can never push the real models' records out and force a multi-second re-hash of 3.6 GB.
+        var records = load().filter {
+            !replaced.contains($0.identity.path) && FileManager.default.fileExists(atPath: $0.identity.path)
+        }
         records.append(contentsOf: fresh)
         if records.count > Self.maximumRecords { records.removeFirst(records.count - Self.maximumRecords) }
         guard let data = try? JSONEncoder().encode(Payload(version: Self.version, records: records)) else { return }

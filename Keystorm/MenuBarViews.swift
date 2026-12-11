@@ -203,10 +203,7 @@ struct RecoveryBanner: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
-            // The notice floats over the workspace, so it is the one place in this shell that carries
-            // custom glass. The system glass handles Reduce Transparency and Increase Contrast.
-            .glassEffect(.regular, in: .rect(cornerRadius: 16))
-            .padding(8)
+
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Notices")
             .accessibilityIdentifier("workspace.recoveryBanner")

@@ -141,19 +141,30 @@ struct ModelResidencyTests {
 }
 
 struct LivePreviewPacingTests {
-    @Test("The first window is polled quickly, then previews settle at two a second")
+    @Test("The first window is polled quickly, then previews budget two seconds of audio per second")
     func steadyCadence() {
         #expect(LivePreviewPacing.interval(sequence: 0, lastDecode: .zero) == .milliseconds(100))
         #expect(LivePreviewPacing.interval(sequence: 0, lastDecode: .seconds(3)) == .milliseconds(100))
-        #expect(LivePreviewPacing.interval(sequence: 5, lastDecode: .zero) == .milliseconds(500))
-        #expect(LivePreviewPacing.interval(sequence: 5, lastDecode: .milliseconds(100)) == .milliseconds(500))
+        #expect(LivePreviewPacing.interval(sequence: 5, lastDecode: .milliseconds(100), decodedSamples: 72_000) == .milliseconds(2_250))
+        #expect(LivePreviewPacing.interval(sequence: 5, lastDecode: .milliseconds(100), decodedSamples: 192_000) == .seconds(6))
     }
 
     @Test("A slow decode backs the loop off so previews take at most half of the worker")
     func slowDecodeBacksOff() {
-        #expect(LivePreviewPacing.interval(sequence: 5, lastDecode: .milliseconds(400)) == .milliseconds(800))
-        #expect(LivePreviewPacing.interval(sequence: 5, lastDecode: .milliseconds(900)) == .milliseconds(1_800))
+        #expect(LivePreviewPacing.interval(sequence: 5, lastDecode: .milliseconds(400)) == .milliseconds(2_250))
+        #expect(LivePreviewPacing.interval(sequence: 5, lastDecode: .milliseconds(1_500)) == .seconds(3))
         #expect(LivePreviewPacing.interval(sequence: 5, lastDecode: .seconds(10)) == .seconds(20))
-        #expect(LivePreviewPacing.interval(sequence: 5, lastDecode: .seconds(-1)) == .milliseconds(500))
+        #expect(LivePreviewPacing.interval(sequence: 5, lastDecode: .seconds(-1)) == .milliseconds(2_250))
+    }
+
+    @Test("A short first dictation window schedules another partial in under a second")
+    func shortDictationCadence() {
+        #expect(LivePreviewPacing.interval(sequence: 1, lastDecode: .milliseconds(120),
+            decodedSamples: 12_800, isDictation: true) == .milliseconds(400))
+        #expect(LivePreviewPacing.interval(sequence: 10, lastDecode: .milliseconds(120),
+            decodedSamples: 192_000, isDictation: true) == .milliseconds(400))
+        #expect(LivePreviewPacing.interval(sequence: 2, lastDecode: .seconds(1), isDictation: true) == .seconds(2))
+        #expect(LivePreviewPacing.interval(sequence: 2, lastDecode: .milliseconds(90),
+            decodedSamples: 192_000, isDictation: true, recovering: true) == .milliseconds(180))
     }
 }

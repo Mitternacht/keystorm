@@ -83,10 +83,9 @@ enum InferenceWorkerDaemon {
         let reader = InferenceWorkerFrameReader(file: .standardInput)
         while !Task.isCancelled {
             do {
-                guard let line = try await Task.detached(priority: .userInitiated, operation: {
-                    try reader.nextLine()
+                guard let (request, previewPCM) = try await Task.detached(priority: .userInitiated, operation: {
+                    try reader.nextRequest()
                 }).value else { break }
-                let request = try InferenceWorkerCodec.decode(InferenceWorkerRequest.self, from: line)
                 guard request.version == 1 else { break }
                 footprintGuard.setRequest(request.id)
                 // While idle, the blocking protocol read exits on the parent's pipe EOF.
@@ -110,35 +109,32 @@ enum InferenceWorkerDaemon {
                 var reply = InferenceWorkerReply(id: request.id, processID: getpid())
                 do {
                     if [.prepareSpeech, .prepareText, .speechPreview, .speech, .extraction, .edit, .transform, .classifyCorrection].contains(request.operation) {
-                        let budget: UInt64 = 6 * 1_024 * 1_024 * 1_024
-                        guard request.parentFootprint > 0, request.parentFootprint < budget else {
-                            throw KeystormError.message("Cannot establish sufficient combined app/worker memory headroom.")
-                        }
-                        let ceiling = budget - request.parentFootprint
+                        let ceiling = try (request.memoryShare ?? .whole).ceiling(parent: request.parentFootprint)
                         footprintGuard.setCeiling(ceiling)
                         try await engine.setMemoryCeiling(Int(ceiling))
                     }
                     switch request.operation {
                     case .ping, .memory: break
+                    case .releaseText: await engine.releaseText()
                     #if DEBUG
                     case .debugWait: try await Task.sleep(for: .seconds(30))
+                    case .debugShortWait: try await Task.sleep(for: .seconds(1))
                     #endif
                     case .prepareSpeech:
                         guard let id = request.modelID,
-                              let model = ModelCatalog.models.first(where: { $0.id == id && $0.purpose == .speech }),
-                              request.previewPCM == nil else {
+                              let model = ModelCatalog.models.first(where: { $0.id == id && $0.purpose == .speech }) else {
                             throw KeystormError.message("Invalid speech preparation request.")
                         }
                         try await engine.prepareSpeech(model: model)
                     case .prepareText:
-                        guard request.transform == nil, request.previewPCM == nil else {
+                        guard request.transform == nil else {
                             throw KeystormError.message("Invalid local text preparation request.")
                         }
                         try await engine.prepareText()
                     case .speechPreview:
                         guard let id = request.modelID,
                               let model = ModelCatalog.models.first(where: { $0.id == id && $0.purpose == .speech }),
-                              let pcm = request.previewPCM else {
+                              let pcm = previewPCM else {
                             throw KeystormError.message("Invalid bounded speech-preview request.")
                         }
                         // Validate bytes before loading the model; decode never trusts

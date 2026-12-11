@@ -5,6 +5,7 @@ import SwiftUI
 /// A bounded presentation value. Audio and full transcript ownership stay in the workspace.
 struct RecordingHUDSnapshot: Equatable {
     var isRecording: Bool
+    var isDictation = false
     var title: String
     var transcript: String
     var status: String
@@ -19,6 +20,7 @@ final class RecordingHUDController {
     private let onStop: @MainActor () -> Void
     private let onOpenBrief: @MainActor () -> Void
     private var panel: RecordingHUDPanel?
+    var isPreviewVisible: Bool { panel?.occlusionState.contains(.visible) == true && panel?.isVisible == true }
 
     init(
         onStop: @escaping @MainActor () -> Void,
@@ -105,79 +107,27 @@ private final class RecordingHUDState {
     )
 }
 
-/// Layout constants on an 8-pt rhythm. The panel is 600 x 220; the glass pieces fill it with an even outer inset so
-/// Liquid Glass keeps room for its own edge highlight and depth.
-private enum RecordingHUDMetrics {
-    static let outerInset: CGFloat = 8
-    static let rowSpacing: CGFloat = 8
-    /// Smaller than the 8-pt layout spacing, so neighbouring glass shapes stay separate at rest and only blend
-    /// while a state change morphs them.
-    static let glassMergeSpacing: CGFloat = 6
-    static let cardCornerRadius: CGFloat = 24
-    static let cardHorizontalInset: CGFloat = 16
-    static let cardVerticalInset: CGFloat = 12
-}
-
-/// Identities that let the glass pieces morph when a take stops: Stop becomes Dismiss in place.
-private enum RecordingHUDGlassID: Hashable, Sendable {
-    case card, status, openBrief, primary
-}
-
 private struct RecordingHUDView: View {
     let state: RecordingHUDState
     let onStop: @MainActor () -> Void
     let onOpenBrief: @MainActor () -> Void
-    @Namespace private var glassNamespace
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        // One container for every glass piece (transcript card, status plate, buttons), so they render together
-        // and morph into each other. The pieces are siblings; glass is never nested.
-        GlassEffectContainer(spacing: RecordingHUDMetrics.glassMergeSpacing) {
-            VStack(spacing: RecordingHUDMetrics.rowSpacing) {
-                RecordingHUDCard(
-                    isRecording: state.snapshot.isRecording,
-                    title: state.snapshot.title,
-                    elapsed: state.snapshot.elapsed,
-                    transcript: state.snapshot.transcript,
-                    namespace: glassNamespace
-                )
-                RecordingHUDFooter(
-                    isRecording: state.snapshot.isRecording,
-                    status: state.snapshot.status,
-                    namespace: glassNamespace,
-                    onStop: { onStop() },
-                    onOpenBrief: { onOpenBrief() }
-                )
-            }
+        VStack(alignment: .leading, spacing: 8) {
+            RecordingHUDHeader(isRecording: state.snapshot.isRecording,
+                               title: state.snapshot.title, elapsed: state.snapshot.elapsed)
+            RecordingHUDTranscript(transcript: state.snapshot.transcript)
+            Spacer(minLength: 0)
+            RecordingHUDFooter(isRecording: state.snapshot.isRecording, status: state.snapshot.status,
+                               onStop: onStop, onOpenBrief: onOpenBrief)
         }
-        .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: state.snapshot.isRecording)
-        .padding(RecordingHUDMetrics.outerInset)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .glassEffect(.regular, in: .rect(cornerRadius: 24))
+        .padding(8)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("recordingHUD")
-    }
-}
-
-/// The text card: take title and clock above the live transcript. It is the one regular-glass plate that carries
-/// text, so it reads over any wallpaper.
-private struct RecordingHUDCard: View {
-    let isRecording: Bool
-    let title: String
-    let elapsed: String
-    let transcript: String
-    let namespace: Namespace.ID
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: RecordingHUDMetrics.rowSpacing) {
-            RecordingHUDHeader(isRecording: isRecording, title: title, elapsed: elapsed)
-            RecordingHUDTranscript(transcript: transcript)
-        }
-        .padding(.horizontal, RecordingHUDMetrics.cardHorizontalInset)
-        .padding(.vertical, RecordingHUDMetrics.cardVerticalInset)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .glassEffect(.regular, in: .rect(cornerRadius: RecordingHUDMetrics.cardCornerRadius))
-        .glassEffectID(RecordingHUDGlassID.card, in: namespace)
     }
 }
 
@@ -199,7 +149,6 @@ private struct RecordingHUDHeader: View {
                         .accessibilityHidden(true)
                     Text(isRecording ? LocalizedStringKey("Recording") : LocalizedStringKey("Recorded take"))
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
                 }
                 Text(title)
                     .font(.headline)
@@ -208,7 +157,6 @@ private struct RecordingHUDHeader: View {
             Spacer(minLength: 8)
             Text(elapsed)
                 .font(.body.monospacedDigit())
-                .foregroundStyle(.secondary)
                 .accessibilityLabel("Elapsed time: \(elapsed)")
         }
     }
@@ -224,7 +172,6 @@ private struct RecordingHUDTranscript: View {
                 VStack(alignment: .leading, spacing: 0) {
                     if transcript.isEmpty {
                         Text("Listening…")
-                            .foregroundStyle(.secondary)
                             .accessibilityIdentifier("recordingHUDTranscript")
                     } else {
                         Text(transcript)
@@ -246,48 +193,30 @@ private struct RecordingHUDTranscript: View {
     }
 }
 
-/// The floating controls: a status plate and glass buttons, siblings of the transcript card in the same container.
-/// Stop is the one prominent button and is red while the microphone is open; once the take has stopped the same
-/// slot becomes a plain glass Dismiss.
 private struct RecordingHUDFooter: View {
     let isRecording: Bool
     let status: String
-    let namespace: Namespace.ID
     let onStop: @MainActor () -> Void
     let onOpenBrief: @MainActor () -> Void
-    @ScaledMetric(relativeTo: .body) private var rowMinHeight: CGFloat = 32
 
     var body: some View {
-        HStack(spacing: RecordingHUDMetrics.rowSpacing) {
+        HStack(spacing: 12) {
             Text(status)
                 .font(.caption)
                 .lineLimit(2)
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .frame(maxWidth: .infinity, minHeight: rowMinHeight, alignment: .leading)
-                .glassEffect(.regular, in: .rect(cornerRadius: rowMinHeight / 2))
-                .glassEffectID(RecordingHUDGlassID.status, in: namespace)
-            Button("Open brief") { onOpenBrief() }
-                .buttonStyle(.glass)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Open brief", action: onOpenBrief)
                 .accessibilityIdentifier("recordingHUDOpenBrief")
-                .glassEffectID(RecordingHUDGlassID.openBrief, in: namespace)
-            if isRecording {
-                Button(action: { onStop() }) {
+            Button(action: onStop) {
+                if isRecording {
                     Label("Stop", systemImage: "stop.fill")
-                }
-                .buttonStyle(.glassProminent)
-                .tint(Color.red)
-                .accessibilityIdentifier("recordingHUDStop")
-                .glassEffectID(RecordingHUDGlassID.primary, in: namespace)
-            } else {
-                Button(action: { onStop() }) {
+                } else {
                     Label("Dismiss", systemImage: "xmark")
                 }
-                .buttonStyle(.glass)
-                .accessibilityIdentifier("recordingHUDStop")
-                .glassEffectID(RecordingHUDGlassID.primary, in: namespace)
             }
+            .accessibilityIdentifier("recordingHUDStop")
         }
-        .controlSize(.large)
+        .buttonStyle(.borderless)
     }
 }
 

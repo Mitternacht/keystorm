@@ -12,7 +12,7 @@ struct DictationDeliveryTests {
         let adapter = DeliveryTestAdapter(text: "Hello 👩🏽‍💻, replace this. Danke!")
         adapter.state.selection = (adapter.state.text as NSString).range(of: "replace this")
         let service = makeService(adapter)
-        let target = try readyTarget(service)
+        let target = try await readyTarget(service)
         let receipt = await service.deliver("morgen ist das meeting in München", to: target, deliveryID: UUID())
         #expect(receipt.outcome == .confirmed)
         #expect(adapter.state.text == "Hello 👩🏽‍💻, morgen ist das meeting in München. Danke!")
@@ -26,7 +26,7 @@ struct DictationDeliveryTests {
     func changedDestinationIsNeverWritten(_ mutation: DeliveryTestMutation) async throws {
         let adapter = DeliveryTestAdapter(text: "Keep café and 👩🏽‍💻.")
         let service = makeService(adapter)
-        let target = try readyTarget(service)
+        let target = try await readyTarget(service)
         switch mutation {
         case .application: adapter.app.bundleIdentifier = "com.apple.Notes"
         case .process: adapter.app.processIdentifier += 1
@@ -44,11 +44,11 @@ struct DictationDeliveryTests {
         "com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable",
         "com.1password.1password", "com.agilebits.onepassword7", "com.example.Unknown", "com.apple.Safari"
     ])
-    func deniedApplicationsAreNotInspected(_ identifier: String) {
+    func deniedApplicationsAreNotInspected(_ identifier: String) async {
         let adapter = DeliveryTestAdapter(text: "private content")
         adapter.app.bundleIdentifier = identifier
         let service = makeService(adapter)
-        guard case .unavailable(let failure) = service.captureTarget() else {
+        guard case .unavailable(let failure) = await service.captureTarget() else {
             Issue.record("An unqualified application must not become a destination.")
             return
         }
@@ -63,13 +63,13 @@ struct DictationDeliveryTests {
 
 
     @Test("An explicitly excluded terminal still blocks local recording without inspecting its field")
-    func explicitlyExcludedTerminalBlocksRecording() {
+    func explicitlyExcludedTerminalBlocksRecording() async {
         let adapter = DeliveryTestAdapter(text: "private shell content")
         adapter.app.bundleIdentifier = "com.apple.Terminal"
         adapter.isTrusted = false
         let service = DictationDeliveryService(adapter: adapter, ownBundleIdentifier: "test.keystorm",
             ownProcessIdentifier: 900, excludedBundleIdentifiers: ["com.apple.Terminal"])
-        guard case .unavailable(let failure) = service.captureTarget() else {
+        guard case .unavailable(let failure) = await service.captureTarget() else {
             Issue.record("Explicit exclusions must refuse capture.")
             return
         }
@@ -115,11 +115,11 @@ struct DictationDeliveryTests {
     }
 
     @Test("A secure field is refused before reading any text")
-    func secureFieldIsNotRead() {
+    func secureFieldIsNotRead() async {
         let adapter = DeliveryTestAdapter(text: "secret")
         adapter.fieldMetadata.subrole = "AXSecureTextField"
         let service = makeService(adapter)
-        guard case .unavailable(let failure) = service.captureTarget() else {
+        guard case .unavailable(let failure) = await service.captureTarget() else {
             Issue.record("Secure field capture must fail.")
             return
         }
@@ -130,11 +130,11 @@ struct DictationDeliveryTests {
     }
 
     @Test("Missing Accessibility access never requests consent or inspects a target")
-    func untrustedCaptureIsNonPrompting() {
+    func untrustedCaptureIsNonPrompting() async {
         let adapter = DeliveryTestAdapter(text: "private")
         adapter.isTrusted = false
         let service = makeService(adapter)
-        guard case .unavailable(let failure) = service.captureTarget() else {
+        guard case .unavailable(let failure) = await service.captureTarget() else {
             Issue.record("Untrusted capture must fail.")
             return
         }
@@ -149,7 +149,7 @@ struct DictationDeliveryTests {
     @Test("Read-only, disabled, and unknown-role fields are refused before text access", arguments: [
         DeliveryUnsupportedField.readOnly, .disabled, .unknownRole
     ])
-    func unsupportedCapabilitiesAreNotRead(_ reason: DeliveryUnsupportedField) {
+    func unsupportedCapabilitiesAreNotRead(_ reason: DeliveryUnsupportedField) async {
         let adapter = DeliveryTestAdapter(text: "preserve me")
         switch reason {
         case .readOnly: adapter.fieldMetadata.selectedTextIsSettable = false
@@ -157,7 +157,7 @@ struct DictationDeliveryTests {
         case .unknownRole: adapter.fieldMetadata.role = "AXGroup"
         }
         let service = makeService(adapter)
-        guard case .unavailable(let failure) = service.captureTarget() else {
+        guard case .unavailable(let failure) = await service.captureTarget() else {
             Issue.record("Unsupported fields must not become destinations.")
             return
         }
@@ -169,7 +169,7 @@ struct DictationDeliveryTests {
     func deliveryIsAtMostOnce() async throws {
         let adapter = DeliveryTestAdapter(text: "Start ")
         let service = makeService(adapter)
-        let target = try readyTarget(service)
+        let target = try await readyTarget(service)
         let id = UUID()
         let first = await service.deliver("Hallo", to: target, deliveryID: id)
         let replay = await service.deliver("different text", to: target, deliveryID: id)
@@ -186,7 +186,7 @@ struct DictationDeliveryTests {
         adapter.acknowledgment = .unknown
         adapter.applyWrite = false
         let service = makeService(adapter)
-        let target = try readyTarget(service)
+        let target = try await readyTarget(service)
         let id = UUID()
         let receipt = await service.deliver("Hallo", to: target, deliveryID: id)
         #expect(receipt.outcome == .uncertain)
@@ -201,7 +201,7 @@ struct DictationDeliveryTests {
         let adapter = DeliveryTestAdapter(text: "Keep ")
         adapter.acknowledgment = .unknown
         let service = makeService(adapter)
-        let receipt = await service.deliver("Grüße aus Berlin", to: try readyTarget(service), deliveryID: UUID())
+        let receipt = await service.deliver("Grüße aus Berlin", to: try await readyTarget(service), deliveryID: UUID())
         #expect(receipt.outcome == .confirmed)
         #expect(adapter.writeCount == 1)
     }
@@ -211,7 +211,7 @@ struct DictationDeliveryTests {
         let adapter = DeliveryTestAdapter(text: "Keep ")
         adapter.applyWrite = false
         let service = makeService(adapter)
-        let receipt = await service.deliver("result", to: try readyTarget(service), deliveryID: UUID())
+        let receipt = await service.deliver("result", to: try await readyTarget(service), deliveryID: UUID())
         #expect(receipt.outcome == .uncertain)
         #expect(adapter.writeCount == 1)
     }
@@ -220,30 +220,30 @@ struct DictationDeliveryTests {
     func permissionsAndSecurityAreRevalidated() async throws {
         let adapter = DeliveryTestAdapter(text: "Keep ")
         let service = makeService(adapter)
-        let target = try readyTarget(service)
+        let target = try await readyTarget(service)
         adapter.fieldMetadata.isProtected = true
         #expect(await service.deliver("result", to: target, deliveryID: UUID()).outcome == .targetChanged)
         #expect(adapter.writeCount == 0)
 
         adapter.fieldMetadata.isProtected = false
-        let anotherTarget = try readyTarget(service)
+        let anotherTarget = try await readyTarget(service)
         adapter.isTrusted = false
         #expect(await service.deliver("result", to: anotherTarget, deliveryID: UUID()).outcome == .failed)
         #expect(adapter.writeCount == 0)
     }
 
     @Test("Invalid UTF-16 ranges and oversized fields fail closed")
-    func malformedOrOversizedSnapshotsAreRefused() {
+    func malformedOrOversizedSnapshotsAreRefused() async {
         let adapter = DeliveryTestAdapter(text: "😀")
         let service = makeService(adapter)
         adapter.state.selection = NSRange(location: 1, length: 0)
-        guard case .unavailable(.unavailableField) = service.captureTarget() else {
+        guard case .unavailable(.unavailableField) = await service.captureTarget() else {
             Issue.record("A range splitting a surrogate pair must fail.")
             return
         }
         adapter.state.text = String(repeating: "a", count: DictationDeliveryService.maximumFieldUTF16 + 1)
         adapter.state.selection = NSRange(location: 0, length: 0)
-        guard case .unavailable(.unavailableField) = service.captureTarget() else {
+        guard case .unavailable(.unavailableField) = await service.captureTarget() else {
             Issue.record("Oversized fields must fail.")
             return
         }
@@ -251,11 +251,11 @@ struct DictationDeliveryTests {
     }
 
     @Test("The serializable destination and receipt contain no field content")
-    func persistedDescriptorContainsOnlyApplicationMetadata() throws {
+    func persistedDescriptorContainsOnlyApplicationMetadata() async throws {
         let marker = "never persist this field content"
         let adapter = DeliveryTestAdapter(text: marker)
         let service = makeService(adapter)
-        let target = try readyTarget(service)
+        let target = try await readyTarget(service)
         let data = try JSONEncoder().encode(target.descriptor)
         #expect(!String(decoding: data, as: UTF8.self).contains(marker))
         #expect(try JSONDecoder().decode(DictationDestinationDescriptor.self, from: data) == target.descriptor)
@@ -267,7 +267,7 @@ struct DictationDeliveryTests {
     func cancellationPreventsInsertion() async throws {
         let adapter = DeliveryTestAdapter(text: "Keep ")
         let service = makeService(adapter)
-        let target = try readyTarget(service)
+        let target = try await readyTarget(service)
         let task = Task { @MainActor in
             await service.deliver("Hallo", to: target, deliveryID: UUID())
         }
@@ -285,7 +285,7 @@ struct DictationDeliveryTests {
         adapter.fieldMetadata.supportsPaste = true
         adapter.changeTextDuringPastePreparation = true
         let service = makeService(adapter)
-        let receipt = await service.deliver("Hallo", to: try readyTarget(service), deliveryID: UUID())
+        let receipt = await service.deliver("Hallo", to: try await readyTarget(service), deliveryID: UUID())
         #expect(receipt.outcome == .targetChanged)
         #expect(adapter.writeCount == 0)
         #expect(adapter.pasteOperation?.restoreCount == 1)
@@ -297,7 +297,7 @@ struct DictationDeliveryTests {
         adapter.fieldMetadata.selectedTextIsSettable = false
         adapter.fieldMetadata.supportsPaste = true
         let service = makeService(adapter)
-        let receipt = await service.deliver("Grüße", to: try readyTarget(service), deliveryID: UUID())
+        let receipt = await service.deliver("Grüße", to: try await readyTarget(service), deliveryID: UUID())
         #expect(receipt.outcome == .confirmed)
         #expect(adapter.writeCount == 1)
         #expect(adapter.pasteOperation?.restoreCount == 1)
@@ -310,7 +310,7 @@ struct DictationDeliveryTests {
         adapter.fieldMetadata.supportsPaste = true
         adapter.pasteCanPerform = false
         let service = makeService(adapter)
-        let receipt = await service.deliver("Hallo", to: try readyTarget(service), deliveryID: UUID())
+        let receipt = await service.deliver("Hallo", to: try await readyTarget(service), deliveryID: UUID())
         #expect(receipt.outcome == .failed)
         #expect(adapter.writeCount == 0)
         #expect(adapter.pasteOperation?.restoreCount == 1)
@@ -323,7 +323,7 @@ struct DictationDeliveryTests {
         adapter.fieldMetadata.supportsPaste = true
         adapter.applyWrite = false
         let service = makeService(adapter)
-        let receipt = await service.deliver("Hallo", to: try readyTarget(service), deliveryID: UUID())
+        let receipt = await service.deliver("Hallo", to: try await readyTarget(service), deliveryID: UUID())
         #expect(receipt.outcome == .uncertain)
         #expect(adapter.writeCount == 1)
         #expect(adapter.pasteOperation?.restoreCount == 0)
@@ -366,6 +366,21 @@ struct DictationDeliveryTests {
         #expect(DictationClipboardLease(text: "dictation", pasteboard: pasteboard) == nil)
         #expect(pasteboard.changeCount == originalCount)
         #expect(pasteboard.data(forType: binary) == data)
+    }
+
+    @Test("A newer clipboard copy survives an already completed background backup")
+    func staleBackgroundClipboardBackupCannotStage() async throws {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        pasteboard.clearContents()
+        try #require(pasteboard.setString("original", forType: .string))
+        let backup = try #require(await DictationClipboardLease.backupInBackground(of: pasteboard))
+        pasteboard.clearContents()
+        try #require(pasteboard.setString("newer copy", forType: .string))
+        let count = pasteboard.changeCount
+        #expect(DictationClipboardLease(text: "dictated", pasteboard: pasteboard, backup: backup) == nil)
+        #expect(pasteboard.changeCount == count)
+        #expect(pasteboard.string(forType: .string) == "newer copy")
     }
 
 
@@ -417,7 +432,7 @@ struct DictationDeliveryTests {
         try #require(AXUIElementSetAttributeValue(editor, kAXSelectedTextRangeAttribute as CFString, axRange) == .success,
                      "The fixture must set its own caret before capture.")
         let captured: DictationCapturedTarget
-        switch service.captureTarget() {
+        switch await service.captureTarget() {
         case .ready(let target): captured = target
         case .unavailable(let failure):
             Issue.record("Native TextEdit capture failed: \(failure.message)")
@@ -497,8 +512,8 @@ struct DictationDeliveryTests {
         DictationDeliveryService(adapter: adapter, ownBundleIdentifier: "test.keystorm", ownProcessIdentifier: 900)
     }
 
-    private func readyTarget(_ service: DictationDeliveryService) throws -> DictationCapturedTarget {
-        guard case .ready(let target) = service.captureTarget() else {
+    private func readyTarget(_ service: DictationDeliveryService) async throws -> DictationCapturedTarget {
+        guard case .ready(let target) = await service.captureTarget() else {
             throw DeliveryTestError.unexpectedCaptureFailure
         }
         return target

@@ -185,7 +185,7 @@ private struct OnboardingFooter: View {
                             .accessibilityIdentifier("onboarding.skip")
                     }
                     Spacer(minLength: 12)
-                    OnboardingProgressCapsule(step: model.step)
+                    OnboardingProgress(step: model.step)
                     if model.canGoBack {
                         Button("Back") { model.goBack() }
                             .buttonStyle(.glass)
@@ -213,8 +213,7 @@ private struct OnboardingFooter: View {
     }
 }
 
-/// Where the person is in setup: a short dot track plus "Step 2 of 5", on one glass capsule.
-private struct OnboardingProgressCapsule: View {
+private struct OnboardingProgress: View {
     let step: OnboardingStep
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -236,7 +235,6 @@ private struct OnboardingProgressCapsule: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .glassEffect()
         .animation(reduceMotion ? nil : .smooth, value: step)
         .accessibilityElement(children: .combine)
     }

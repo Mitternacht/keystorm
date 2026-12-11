@@ -4,6 +4,41 @@ import Testing
 @testable import Keystorm
 
 struct InputLevelMeterTests {
+    @Test("The wave grows and travels faster with speech, remains bounded, and clears on silence")
+    func waveTracksLoudness() {
+        var soft = SpeechWave()
+        var loud = SpeechWave()
+        for level in [Double.nan, .infinity, -1, 0.05] {
+            soft.update(level: level, elapsed: 0.033)
+            #expect(soft == SpeechWave())
+        }
+        soft.update(level: Double(AudioLevelScale.normalized(amplitude: 0.03)), elapsed: 0.033)
+        loud.update(level: 1.4, elapsed: 0.033)
+        #expect(soft.strength > 0.5 && soft.strength < loud.strength)
+        #expect(loud.strength == 1 && loud.phase > soft.phase)
+        let first = loud.phase
+        for _ in 0..<100 { loud.update(level: 1, elapsed: 0.033) }
+        #expect(loud.phase != first && (0..<1).contains(loud.phase))
+        loud.update(level: 0, elapsed: 0.033)
+        #expect(loud == SpeechWave())
+    }
+
+    @Test("A syllable starts the wave and a stalled input fades to rest")
+    func waveUsesMeterEnvelope() {
+        let meter = InputLevelMeter()
+        var envelope = LevelSmoother()
+        var wave = SpeechWave()
+        meter.publish(rms: 0.07, peak: 0.19, at: 1)
+        wave.update(level: Double(envelope.step(target: meter.read(at: 2).meterTarget, elapsed: 0.033)), elapsed: 0.033)
+        let onset = wave.strength
+        #expect(onset > 0.5 && wave.phase > 0)
+        let stalled = meter.read(at: 500_000_001).meterTarget
+        wave.update(level: Double(envelope.step(target: stalled, elapsed: 0.1)), elapsed: 0.1)
+        #expect(wave.strength > 0 && wave.strength < onset)
+        wave.update(level: Double(envelope.step(target: stalled, elapsed: 1.5)), elapsed: 1.5)
+        #expect(wave == SpeechWave())
+    }
+
     // MARK: Scale
 
     @Test("Silence is empty, full scale is full, and the scale only rises")

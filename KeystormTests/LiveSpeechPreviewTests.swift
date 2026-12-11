@@ -3,7 +3,7 @@ import Testing
 @testable import Keystorm
 
 struct LiveSpeechPreviewTests {
-    @Test("Preview PCM uses bounded little-endian Float32 without lossy JSON numbers")
+    @Test("Preview PCM uses bounded little-endian Float32")
     func pcmRoundTrip() throws {
         var samples = [Float](repeating: 0, count: LiveSpeechPreviewPCM.minimumSamples)
         samples[0] = 1
@@ -15,11 +15,12 @@ struct LiveSpeechPreviewTests {
         #expect(data.count == samples.count * 4)
         let decoded = try LiveSpeechPreviewPCM.decode(data)
         #expect(decoded.map(\.bitPattern) == samples.map(\.bitPattern))
-        let request = InferenceWorkerRequest(operation: .speechPreview, modelID: ModelCatalog.primarySpeech.id, previewPCM: data)
-        let frame = try InferenceWorkerCodec.frame(request)
-        let copy = try InferenceWorkerCodec.decode(InferenceWorkerRequest.self, from: Data(frame.dropLast()))
-        #expect(copy.previewPCM == data)
-        #expect(try LiveSpeechPreviewPCM.decode(try #require(copy.previewPCM)) == decoded)
+        let request = InferenceWorkerRequest(operation: .speechPreview, modelID: ModelCatalog.primarySpeech.id)
+        let frame = try InferenceWorkerCodec.frameRequest(request, previewPCM: data)
+        let headerEnd = try #require(frame.firstIndex(of: 0x0A))
+        let copy = try InferenceWorkerCodec.decode(InferenceWorkerRequest.self, from: Data(frame[..<headerEnd]))
+        #expect(copy.previewPCMByteCount == data.count)
+        #expect(Data(frame.dropFirst(headerEnd + 1)) == data)
     }
 
     @Test("Both PCM endpoints reject bad lengths and nonfinite samples")

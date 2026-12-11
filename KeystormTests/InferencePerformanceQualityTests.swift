@@ -1,4 +1,5 @@
 import Foundation
+import MLXGuidedGeneration
 import Testing
 @testable import Keystorm
 
@@ -21,6 +22,58 @@ struct InferencePerformanceQualityTests {
         #expect(Set(decoded.keys) == ["source", "language_policy", "context"])
         let noContext = try LocalInference.transformUserMessage(source: "unchanged", languagePolicy: .mixedEnglishGerman)
         #expect(noContext == #"{"source":"unchanged","language_policy":"mixedEnglishGerman"}"#)
+    }
+
+    @Test("Measure structural grammar fast-forward with exact installed-model output checks",
+          .enabled(if: ProcessInfo.processInfo.environment["KEYSTORM_MEASURE_GRAMMAR_FAST_FORWARD"] == "1"),
+          .exclusiveModelUse, .timeLimit(.minutes(5)))
+    func installedGrammarFastForwardMeasurement() async throws {
+        let models = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+            appropriateFor: nil, create: false).appendingPathComponent("Keystorm/Models")
+        let fixtures: [(DictationOutputMode, String, DictationContextSnapshot?)] = [
+            (.clean, "please send die Rechnung to Anna no wait I mean to Müller before 5 pm", nil),
+            (.clean, "please send die Rechnung to Müller and keep 42 Dateien local",
+                .init(profile: .chat, availability: .application)),
+            (.email, "Hallo Anna, bitte sende mir die Rechnung bis morgen. Danke, Alex.", nil)
+        ]
+        var baseline: [String] = []
+        for enabled in [false, true] {
+            let engine = LocalInference(modelDirectory: models, sourceDraftEnabled: false, transformFastForward: enabled)
+            do {
+                let config = try await engine.configuration(for: ModelCatalog.primaryText)
+                try await engine.prepareText()
+                var outputs: [String] = []
+                var times: [UInt64] = []
+                var forcedTokens = 0
+                for pass in 0...2 {
+                    for (mode, source, context) in fixtures {
+                        let request = DictationTransformRequest(sourceRevisionID: UUID(),
+                            sourceSHA256: DictationTransformPolicy.sourceDigest(source), mode: mode,
+                            sourceText: source, configuration: config, context: context)
+                        let diagnostics = GuidedGenerationDiagnosticSink()
+                        let result = try await GuidedGenerationDiagnosticSink.$current.withValue(diagnostics) {
+                            try await engine.transform(request)
+                        }
+                        try LocalInference.validateTransformReply(result, request: request)
+                        #expect(diagnostics.grammarTerminated)
+                        guard pass > 0 else { continue }
+                        outputs.append(result.text)
+                        forcedTokens += diagnostics.fastForwardTokenIDs.count
+                        let memory = await engine.memorySnapshot()
+                        times.append(try #require(memory["transformGenerationMicroseconds"]))
+                    }
+                }
+                if enabled { #expect(outputs == baseline) } else { baseline = outputs }
+                let sorted = times.sorted()
+                let midpoint = sorted.count / 2
+                let median = Double(sorted[midpoint - 1] + sorted[midpoint]) / 2_000
+                print("GRAMMAR_FAST_FORWARD enabled=\(enabled) warm_samples=\(times.count) p50_ms=\(median) forced_tokens=\(forcedTokens)")
+                await engine.releaseText()
+            } catch {
+                await engine.releaseText()
+                throw error
+            }
+        }
     }
 
     @Test("Performance changes preserve the installed model's mixed English and German transforms",
@@ -60,7 +113,7 @@ struct InferencePerformanceQualityTests {
                 let configuration = try await engine.configuration(for: ModelCatalog.primaryText)
                 try await engine.prepareText()
                 let prepared = await engine.memorySnapshot()
-                #expect(prepared["textModelPrefixBuilds", default: 0] == (caching ? 1 : 0))
+                #expect(prepared["textModelPrefixBuilds", default: 0] + prepared["textModelPrefixDiskRestores", default: 0] == (caching ? 1 : 0))
                 #expect(prepared["textModelPrefixHits", default: 0] == 0)
                 #expect(prepared["textModelPrefixRetainedBytes", default: 0] <= LocalTextPrefixCache.maximumRetainedBytes)
                 if caching {
@@ -81,7 +134,7 @@ struct InferencePerformanceQualityTests {
                 let after = await engine.memorySnapshot()
                 observations.append(prepared)
                 observations.append(after)
-                #expect(after["textModelPrefixBuilds", default: 0] == (caching ? 1 : 0))
+                #expect(after["textModelPrefixBuilds", default: 0] + after["textModelPrefixDiskRestores", default: 0] == (caching ? 1 : 0))
                 #expect(after["textModelPrefixHits", default: 0] == (caching ? 1 : 0))
                 print("CLEAN_PREFIX_PREWARM cached=\(caching) before_builds=\(prepared["textModelPrefixBuilds", default: 0]) after_hits=\(after["textModelPrefixHits", default: 0]) output=\(result.text)")
                 await engine.releaseText()
@@ -110,8 +163,12 @@ struct InferencePerformanceQualityTests {
         let sources = [
             "um please send die Rechnung to Müller not today and keep 42 Dateien local",
             "äh bitte send the invoice an Müller nicht heute und behalte 42 Dateien lokal",
-            "send die Rechnung to Anna no wait I mean to Müller before 5 pm"
+            "send die Rechnung to Anna no wait I mean to Müller before 5 pm",
+            "please send die Rechnung to Müller and keep 42 Dateien local",
+            "bitte send the invoice an Müller und behalte 42 Dateien lokal"
         ]
+        let contexts: [DictationContextSnapshot?] = [nil, nil, nil,
+            .init(profile: .email, availability: .application), .init(profile: .chat, availability: .application)]
         var observations: [PrefixFidelityObservation] = []
         var configuration: ProcessingConfiguration?
         for caching in [false, true] {
@@ -124,7 +181,7 @@ struct InferencePerformanceQualityTests {
                     let cleaned = DictationFillerCleanup.apply(to: DictationSpokenFormatting.apply(to: source))
                     let request = DictationTransformRequest(sourceRevisionID: UUID(),
                         sourceSHA256: DictationTransformPolicy.sourceDigest(cleaned), mode: .clean,
-                        languagePolicy: .mixedEnglishGerman, sourceText: cleaned, configuration: config)
+                        languagePolicy: .mixedEnglishGerman, sourceText: cleaned, configuration: config, context: contexts[index])
                     let started = ContinuousClock.now
                     let result: DictationTransformResult?
                     let failure: DictationTransformGenerationFailure?
@@ -151,8 +208,8 @@ struct InferencePerformanceQualityTests {
                     print("PREFIX_FIDELITY cache=\(caching) fixture=\(index) validated=\(observation.validated) output=\(envelopeText ?? "<missing>")")
                 }
                 let memory = await engine.memorySnapshot()
-                #expect(memory["textModelPrefixHits", default: 0] == (caching ? 2 : 0))
-                #expect(memory["textModelPrefixBuilds", default: 0] == (caching ? 1 : 0))
+                #expect(memory["textModelPrefixHits", default: 0] == (caching ? UInt64(sources.count - 1) : 0))
+                #expect(memory["textModelPrefixBuilds", default: 0] + memory["textModelPrefixDiskRestores", default: 0] == (caching ? 1 : 0))
                 await engine.releaseText()
             } catch {
                 await engine.releaseText()

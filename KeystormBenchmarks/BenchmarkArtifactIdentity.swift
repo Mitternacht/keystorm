@@ -24,8 +24,7 @@ nonisolated struct BenchmarkArtifactIdentity: Encodable, Sendable {
               executable.path.hasPrefix(root.path + "/") else {
             throw Failure.invalidBundle
         }
-        guard let entries = FileManager.default.enumerator(at: root,
-            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else {
+        guard let entries = FileManager.default.enumerator(atPath: root.path) else {
             throw Failure.invalidBundle
         }
         let signatures: [[UInt8]] = [
@@ -36,14 +35,15 @@ nonisolated struct BenchmarkArtifactIdentity: Encodable, Sendable {
         ]
         let magic = Set(signatures.map { Data($0) })
         var images: [String: [Image]] = [:]
-        for case let url as URL in entries {
-            let relative = String(url.path.dropFirst(root.path.count + 1))
+        // Keep image names relative even when macOS enumerates /tmp as /private/tmp.
+        for case let relative as String in entries {
             if relative.split(separator: "/").contains(where: {
                 $0.hasSuffix(".xctest") || $0.hasSuffix(".dSYM") || $0 == "_CodeSignature" || $0 == ".git"
             }) {
                 entries.skipDescendants()
                 continue
             }
+            let url = root.appendingPathComponent(relative)
             let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
             let file = try FileHandle(forReadingFrom: url)

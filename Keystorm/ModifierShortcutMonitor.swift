@@ -112,9 +112,10 @@ final class ModifierShortcutMonitor: ModifierShortcutMonitoring {
         switch input.kind {
         case .flagsChanged:
             outputs = detector.flagsChanged(keyCode: input.keyCode, rawFlags: input.rawFlags, at: input.timestamp)
-        case .keyDown, .pointerDown:
-            detector.otherInput(at: input.timestamp)
-            outputs = []
+        case .keyDown:
+            outputs = detector.otherInput(at: input.timestamp, isKey: true)
+        case .pointerDown:
+            outputs = detector.otherInput(at: input.timestamp, isKey: false)
         }
         deliver(outputs)
         scheduleConfirmation()

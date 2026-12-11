@@ -476,23 +476,9 @@ struct BriefCaptureBar: View {
             }
         }
         .padding(12)
-        .modifier(BriefCaptureSurface())
+        .glassEffect(.regular, in: .rect(cornerRadius: 20))
         .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 4)
         .fixedSize(horizontal: false, vertical: true)
-    }
-}
-
-/// The floating recording controls sit above the document's opaque content layer.
-private struct BriefCaptureSurface: ViewModifier {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
-    func body(content: Content) -> some View {
-        if reduceTransparency {
-            content.background(Color(nsColor: .controlBackgroundColor), in: .rect(cornerRadius: 20))
-                .overlay(RoundedRectangle(cornerRadius: 20).stroke(.separator))
-        } else {
-            content.glassEffect(.regular, in: .rect(cornerRadius: 20))
-        }
     }
 }
 

@@ -4,6 +4,23 @@ import Testing
 @testable import Keystorm
 
 struct InferenceWorkerTests {
+    @Test("The optional speech decoder and cold text load share the parent's existing six GiB budget")
+    func coldWarmupSharesMemory() throws {
+        let total = InferenceWorkerMemoryShare.total
+        let reserved = InferenceWorkerMemoryShare.provisionalBytes
+        for parent: UInt64 in [1, 200 * 1_048_576, total - reserved - 1] {
+            let text = try InferenceWorkerMemoryShare.warmingText.ceiling(parent: parent)
+            let speech = try InferenceWorkerMemoryShare.provisionalSpeech.ceiling(parent: parent)
+            #expect(speech == reserved)
+            #expect(parent + text + speech == total)
+            #expect(try InferenceWorkerMemoryShare.whole.ceiling(parent: parent) == total - parent)
+        }
+        for parent in [0, total - reserved, total, UInt64.max] {
+            #expect(throws: KeystormError.self) { try InferenceWorkerMemoryShare.warmingText.ceiling(parent: parent) }
+            #expect(throws: KeystormError.self) { try InferenceWorkerMemoryShare.provisionalSpeech.ceiling(parent: parent) }
+        }
+    }
+
     @Test("RPC frames preserve IDs and literal source text")
     func frameRoundTrip() throws {
         let source = TranscriptRevision(rawText: "Use café 🧠, not cloud.", text: "Use café 🧠, not cloud.")
@@ -62,6 +79,39 @@ struct InferenceWorkerTests {
         }
         try withReader(Data("truncated".utf8)) { reader in
             #expect(throws: (any Error).self) { try reader.nextLine() }
+        }
+    }
+
+    @Test("Binary preview payloads preserve newline bytes and the following JSON request")
+    func binaryPreviewFollowedByJSON() throws {
+        let preview = InferenceWorkerRequest(operation: .speechPreview)
+        let ping = InferenceWorkerRequest(operation: .ping)
+        let pcm = Data(repeating: 0x0A, count: LiveSpeechPreviewPCM.maximumBytes)
+        var frames = try InferenceWorkerCodec.frameRequest(preview, previewPCM: pcm)
+        let headerLength = try #require(frames.firstIndex(of: 0x0A)) + 1
+        let pingFrame = try InferenceWorkerCodec.frameRequest(ping)
+        frames.append(pingFrame)
+        try withReader(frames) { reader in
+            let first = try #require(try reader.nextRequest())
+            let second = try #require(try reader.nextRequest())
+            #expect(first.request.id == preview.id && first.previewPCM == pcm)
+            #expect(second.request.id == ping.id && second.previewPCM == nil)
+            #expect(try reader.nextRequest() == nil)
+            #expect(reader.scannedByteCount == headerLength + pingFrame.count)
+        }
+    }
+
+    @Test("The request reader rejects truncated or oversized binary preview payloads")
+    func binaryPreviewBounds() throws {
+        var preview = InferenceWorkerRequest(operation: .speechPreview, previewPCMByteCount: LiveSpeechPreviewPCM.maximumBytes + 1)
+        try withReader(InferenceWorkerCodec.frame(preview)) { reader in
+            #expect(throws: (any Error).self) { try reader.nextRequest() }
+        }
+        preview.previewPCMByteCount = 8
+        var truncated = try InferenceWorkerCodec.frame(preview)
+        truncated.append(contentsOf: [0x00, 0x0A, 0x00, 0x00])
+        try withReader(truncated) { reader in
+            #expect(throws: (any Error).self) { try reader.nextRequest() }
         }
     }
 

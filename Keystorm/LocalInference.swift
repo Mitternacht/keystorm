@@ -33,9 +33,12 @@ actor LocalInference {
     private var speechID: String?
     private var text: ModelContainer?
     private var grammarCache: LocalGrammarCache?
-    private let textPrefixCache = LocalTextPrefixCache()
+    /// The grammar resources being built alongside the text model's weights, until first used.
+    private var grammarWarmup: GrammarWarmup?
+    private let textPrefixCache: LocalTextPrefixCache
     private let textPrefixReuseEnabled: Bool
     private let sourceDraftEnabled: Bool
+    private let transformFastForward: Bool
     private(set) var lastTransformPromptSHA256: String?
     private var lastTransformMetrics: [String: UInt64] = [:]
     private var operationInProgress = false
@@ -51,11 +54,42 @@ actor LocalInference {
     private var textModelLoadMicroseconds: UInt64 = 0
 
     /// The default enables prefix reuse; qualification can compare the full-prefill path.
-    init(modelDirectory: URL, textPrefixReuseEnabled: Bool = true, sourceDraftEnabled: Bool = true) {
+    init(modelDirectory: URL, textPrefixReuseEnabled: Bool = true, sourceDraftEnabled: Bool = true,
+         transformFastForward: Bool = LocalGrammarCache.fastForwardEnabled) {
         self.modelDirectory = modelDirectory
         self.textPrefixReuseEnabled = textPrefixReuseEnabled
         self.sourceDraftEnabled = sourceDraftEnabled
+        self.transformFastForward = transformFastForward
         integrityStore = ModelIntegrityStore(modelDirectory: modelDirectory)
+        textPrefixCache = LocalTextPrefixCache(persistence: Self.textPrefixPersistence(modelDirectory: modelDirectory))
+    }
+
+    /// Built prompt prefixes live beside the models and are only valid for this exact model revision and this
+    /// exact app binary (its inode, size and modification time), so an update or rebuild starts them over.
+    private static func textPrefixPersistence(modelDirectory: URL) -> LocalTextPrefixCache.Persistence? {
+        guard let revision = ModelCatalog.primaryText.revision,
+              let executable = Bundle.main.executableURL,
+              let binary = ModelFileIdentity.current(at: executable) else { return nil }
+        // Debug builds keep their code in a separate dylib beside a small stub executable.
+        let debugDylib = ModelFileIdentity.current(at: executable.deletingLastPathComponent()
+            .appendingPathComponent(executable.lastPathComponent + ".debug.dylib"))
+        var parts: [String] = [ModelCatalog.primaryText.id, revision]
+        for file in [binary, debugDylib].compactMap({ $0 }) {
+            parts.append(String(file.inode))
+            parts.append(String(file.size))
+            parts.append(String(file.modifiedSeconds))
+            parts.append(String(file.modifiedNanoseconds))
+        }
+        let identity = parts.joined(separator: "|")
+        return .init(directory: LocalTextPrefixCache.Persistence.root(in: modelDirectory),
+                     identity: identity)
+    }
+
+    /// There is no in-app uninstall. A model removed from disk no longer needs its generated prefixes.
+    func removeOrphanedTextPrefixes() {
+        let manager = FileManager.default
+        guard !manager.fileExists(atPath: directory(ModelCatalog.primaryText).path) else { return }
+        try? manager.removeItem(at: LocalTextPrefixCache.Persistence.root(in: modelDirectory))
     }
 
     /// The worker subtracts the parent process footprint from the shared Mac budget.
@@ -466,12 +500,13 @@ actor LocalInference {
             // comparing actual tokens avoids guessing delimiters or retaining dictated text.
             if prefixReuseEnabled {
                 do {
-                    let fixedTokens = try modelContext.tokenizer.applyChatTemplate(
-                        messages: [["role": "system", "content": system],
-                                   ["role": "user", "content": ""]], tools: nil,
-                        additionalContext: ["enable_thinking": false])
-                    if let prepared = try prefixCache.prepare(input, systemTokens: fixedTokens,
-                        model: modelContext.model, maximumBytes: prefixByteLimit) {
+                    if let prepared = try prefixCache.prepare(input, mode: request.mode, system: system,
+                        model: modelContext.model, maximumBytes: prefixByteLimit, tokenize: { fixed in
+                            try modelContext.tokenizer.applyChatTemplate(
+                                messages: [["role": "system", "content": fixed],
+                                           ["role": "user", "content": ""]], tools: nil,
+                                additionalContext: ["enable_thinking": false])
+                        }) {
                         generationContext.model = prepared.model
                         generationInput = prepared.input
                         reusedPrefix = true
@@ -951,12 +986,13 @@ actor LocalInference {
                     ]
                     let input = try await context.processor.prepare(input: UserInput(
                         messages: messages, additionalContext: ["enable_thinking": false]))
-                    let fixedTokens = try context.tokenizer.applyChatTemplate(
-                        messages: [["role": "system", "content": system],
-                                   ["role": "user", "content": ""]], tools: nil,
-                        additionalContext: ["enable_thinking": false])
-                    _ = try prefixCache.prepare(input, systemTokens: fixedTokens,
-                        model: context.model, maximumBytes: maximumBytes)
+                    _ = try prefixCache.prepare(input, mode: .clean, system: system,
+                        model: context.model, maximumBytes: maximumBytes) { fixed in
+                            try context.tokenizer.applyChatTemplate(
+                                messages: [["role": "system", "content": fixed],
+                                           ["role": "user", "content": ""]], tools: nil,
+                                additionalContext: ["enable_thinking": false])
+                        }
                 }
             } catch is CancellationError { throw CancellationError() }
             catch {
@@ -987,8 +1023,17 @@ actor LocalInference {
         if changed { await releaseText() }
         if text == nil {
             let started = ContinuousClock.now
+            // The grammar tokenizer (about 210 ms) and the Clean schema are built on another thread as soon as
+            // the tokenizer exists, while the weights are still being read.
+            let warmup = GrammarWarmup()
+            let fastForward = transformFastForward
+            grammarWarmup = warmup
             text = try await LLMModelFactory.shared.loadContainer(
-                from: directory(ModelCatalog.primaryText), using: LocalTokenizerLoader())
+                from: directory(ModelCatalog.primaryText), using: LocalTokenizerLoader(onLoad: {
+                    warmup.start($0, transformFastForward: fastForward)
+                }))
+            // The checkpoint's read buffers are gone now; keep only the model itself resident.
+            Self.returnFreedMemoryToSystem()
             textModelLoads += 1
             textModelLoadMicroseconds += Self.microseconds(started.duration(to: .now))
         }
@@ -1011,16 +1056,35 @@ actor LocalInference {
 
     private func grammarResources(in container: ModelContainer) async throws -> LocalGrammarCache {
         if let grammarCache { return grammarCache }
-        let cache = try await container.perform { context in try LocalGrammarCache(hostTokenizer: context.tokenizer) }
+        if let warmup = grammarWarmup {
+            grammarWarmup = nil
+            if let built = await warmup.result() {
+                grammarCache = built
+                return built
+            }
+        }
+        let fastForward = transformFastForward
+        let cache = try await container.perform { context in
+            try LocalGrammarCache(hostTokenizer: context.tokenizer, transformFastForward: fastForward)
+        }
         grammarCache = cache
         return cache
     }
 
     func releaseText() async {
         textPrefixCache.clear()
+        grammarWarmup = nil
         grammarCache = nil
         text = nil
         MLX.Memory.clearCache()
+        Self.returnFreedMemoryToSystem()
+    }
+
+    /// The weight load reads gigabytes through ordinary heap buffers. Once they are freed, the heap may keep
+    /// those pages as its own (they still count against the worker's footprint, measured at about 1.2 GB after
+    /// unloading the text model) until it is told to give them back.
+    static func returnFreedMemoryToSystem() {
+        _ = malloc_zone_pressure_relief(nil, 0)
     }
 
     private func directory(_ model: ModelDescriptor) -> URL {
@@ -1146,6 +1210,10 @@ actor LocalInference {
     nonisolated static func sha256(_ url: URL) throws -> String {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
+        return try sha256(file)
+    }
+
+    nonisolated static func sha256(_ file: FileHandle) throws -> String {
         var hasher = SHA256()
         // Foundation's bridged NSData read results can accumulate in an outer
         // autorelease pool while hashing a multi-GB artifact. One reusable POSIX
@@ -1411,8 +1479,35 @@ nonisolated struct ExtractionEnvelope: Decodable, Sendable {
     """
 }
 
+/// Builds the grammar tokenizer and compiles the Clean schema on a background thread while the text model's
+/// weights are still loading. Nil on any failure; the caller then builds them the ordinary way.
+nonisolated final class GrammarWarmup: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<LocalGrammarCache?, Never>?
+
+    func start(_ tokenizer: any MLXLMCommon.Tokenizer, transformFastForward: Bool) {
+        let task = Task.detached(priority: .userInitiated) { () -> LocalGrammarCache? in
+            guard let cache = try? LocalGrammarCache(hostTokenizer: tokenizer, transformFastForward: transformFastForward) else { return nil }
+            try? cache.prime(.dictationTransform)
+            return cache
+        }
+        lock.withLock { self.task = task }
+    }
+
+    func result() async -> LocalGrammarCache? {
+        await lock.withLock { task }?.value
+    }
+}
+
 /// Shared with the opt-in Release harness so comparisons use the production chat template.
 nonisolated struct LocalTokenizerLoader: TokenizerLoader {
+    /// Called with the finished tokenizer, before the weights are done (see `GrammarWarmup`).
+    var onLoad: (@Sendable (any MLXLMCommon.Tokenizer) -> Void)?
+
+    init(onLoad: (@Sendable (any MLXLMCommon.Tokenizer) -> Void)? = nil) {
+        self.onLoad = onLoad
+    }
+
     func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
         let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
         let template = try String(contentsOf: directory.appendingPathComponent("chat_template.jinja"), encoding: .utf8)
@@ -1422,6 +1517,7 @@ nonisolated struct LocalTokenizerLoader: TokenizerLoader {
         guard adapter.decode(tokenIds: check, skipSpecialTokens: false).hasSuffix("<think>\n\n</think>\n\n") else {
             throw KeystormError.message("The installed chat template did not disable thinking as expected.")
         }
+        onLoad?(adapter)
         return adapter
     }
 }

@@ -58,10 +58,9 @@ final class AppPresentation {
         applyPolicy(showInDock ? .regular : .accessory)
     }
 
-    /// The workspace window opens by itself at launch only when the app is a regular Dock app, or when the
-    /// run is an isolated UI or unit test. A menu-bar app waits for the person to ask for it.
-    static func presentsWorkspaceAtLaunch(showInDock: Bool, isolatedRun: Bool) -> Bool {
-        showInDock || isolatedRun
+    /// Only isolated UI runs need the workspace immediately. Normal launches wait for Open.
+    static func presentsWorkspaceAtLaunch(isolatedRun: Bool, hostedUnitTest: Bool) -> Bool {
+        isolatedRun && !hostedUnitTest
     }
 }
 

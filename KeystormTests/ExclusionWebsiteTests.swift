@@ -89,10 +89,10 @@ struct ExclusionWebsiteTests {
 
     @Test("A field on a blocked website blocks recording at Start, with no context and no selection read",
           arguments: DeliverySafetyPath.allCases)
-    func blockedWebsiteRefusedAtStart(_ path: DeliverySafetyPath) throws {
+    func blockedWebsiteRefusedAtStart(_ path: DeliverySafetyPath) async throws {
         let adapter = DeliverySafetyAdapter(path)
         adapter.webLookup = .webContent([url("https://login.bank.example/session")])
-        let capture = DeliverySafetyAdapter.service(adapter).captureForStart(contextSettings: .init(mode: .nearbyText),
+        let capture = await DeliverySafetyAdapter.service(adapter).captureForStart(contextSettings: .init(mode: .nearbyText),
             pasteIntoOtherApps: true, exclusions: DictationUserExclusions(websites: ["bank.example"]))
         let failure = try #require(deliverySafetyFailure(capture.target))
         #expect(failure == .excludedWebsite)
@@ -104,10 +104,10 @@ struct ExclusionWebsiteTests {
 
     @Test("A page address that cannot be read fails safe: Copy only, no context, recording continues",
           arguments: DeliverySafetyPath.allCases, [DictationWebDocumentLookup.unavailable, .webContent([nil])])
-    func unverifiedWebsiteIsCopyOnly(_ path: DeliverySafetyPath, _ lookup: DictationWebDocumentLookup) throws {
+    func unverifiedWebsiteIsCopyOnly(_ path: DeliverySafetyPath, _ lookup: DictationWebDocumentLookup) async throws {
         let adapter = DeliverySafetyAdapter(path)
         adapter.webLookup = lookup
-        let capture = DeliverySafetyAdapter.service(adapter).captureForStart(contextSettings: .init(mode: .application),
+        let capture = await DeliverySafetyAdapter.service(adapter).captureForStart(contextSettings: .init(mode: .application),
             pasteIntoOtherApps: true, exclusions: DictationUserExclusions(websites: ["bank.example"]))
         let failure = try #require(deliverySafetyFailure(capture.target))
         #expect(failure == .unverifiedWebsite)
@@ -119,10 +119,10 @@ struct ExclusionWebsiteTests {
 
     @Test("Native fields and allowed pages are captured as before", arguments: DeliverySafetyPath.allCases,
           [DictationWebDocumentLookup.notWebContent, .webContent([url("https://mail.other.org/compose")])])
-    func allowedFieldsAreCaptured(_ path: DeliverySafetyPath, _ lookup: DictationWebDocumentLookup) throws {
+    func allowedFieldsAreCaptured(_ path: DeliverySafetyPath, _ lookup: DictationWebDocumentLookup) async throws {
         let adapter = DeliverySafetyAdapter(path)
         adapter.webLookup = lookup
-        let target = try adapter.readyTarget(DeliverySafetyAdapter.service(adapter),
+        let target = try await adapter.readyTarget(DeliverySafetyAdapter.service(adapter),
                                              exclusions: DictationUserExclusions(websites: ["bank.example"]))
         #expect(target.descriptor.bundleIdentifier == adapter.app.bundleIdentifier)
         #expect(adapter.webLookups == 1)
@@ -133,26 +133,26 @@ struct ExclusionWebsiteTests {
         let adapter = DeliverySafetyAdapter(path)
         adapter.webLookup = .webContent([url("https://bank.example/")])
         let service = DeliverySafetyAdapter.service(adapter)
-        let target = try adapter.readyTarget(service, exclusions: DictationUserExclusions(applications: ["com.example.Vault"]))
+        let target = try await adapter.readyTarget(service, exclusions: DictationUserExclusions(applications: ["com.example.Vault"]))
         #expect(await service.deliver("Hallo", to: target, deliveryID: UUID()).outcome != .failed)
         #expect(adapter.webLookups == 0)
     }
 
     @Test("A terminal input on a blocked website blocks recording instead of offering Copy")
-    func terminalOnBlockedWebsiteBlocks() throws {
+    func terminalOnBlockedWebsiteBlocks() async throws {
         let adapter = DeliverySafetyAdapter(.pasteFallback)
         adapter.fieldMetadata.isTerminalInput = true
         adapter.webLookup = .webContent([url("https://console.bank.example/")])
-        let failure = try #require(deliverySafetyFailure(DeliverySafetyAdapter.service(adapter)
+        let failure = try #require(deliverySafetyFailure(await DeliverySafetyAdapter.service(adapter)
             .captureTarget(pasteIntoOtherApps: true, exclusions: DictationUserExclusions(websites: ["bank.example"]))))
         #expect(failure == .excludedWebsite)
     }
 
     @Test("With Paste into other apps off, a browser is not inspected for its address")
-    func pasteOffDoesNotInspect() throws {
+    func pasteOffDoesNotInspect() async throws {
         let adapter = DeliverySafetyAdapter(.pasteFallback)
         adapter.webLookup = .webContent([url("https://bank.example/")])
-        let failure = try #require(deliverySafetyFailure(DeliverySafetyAdapter.service(adapter)
+        let failure = try #require(deliverySafetyFailure(await DeliverySafetyAdapter.service(adapter)
             .captureTarget(pasteIntoOtherApps: false, exclusions: DictationUserExclusions(websites: ["bank.example"]))))
         #expect(failure == .unsupportedApplication)
         #expect(adapter.focusRequests.isEmpty)
@@ -168,7 +168,7 @@ struct ExclusionWebsiteTests {
         adapter.webLookup = .webContent([url("https://notes.other.org/")])
         let service = DeliverySafetyAdapter.service(adapter)
         let startExclusions = DictationUserExclusions(websites: change == .blockedDuringRecording ? [] : ["bank.example"])
-        let target = try adapter.readyTarget(service, exclusions: startExclusions)
+        let target = try await adapter.readyTarget(service, exclusions: startExclusions)
         switch change {
         case .navigatedToBlockedPage: adapter.webLookup = .webContent([url("https://bank.example/transfer")])
         case .addressBecameUnreadable: adapter.webLookup = .unavailable
@@ -190,7 +190,7 @@ struct ExclusionWebsiteTests {
         adapter.webLookup = .webContent([url("https://notes.other.org/")])
         let service = DeliverySafetyAdapter.service(adapter)
         let exclusions = DictationUserExclusions(websites: ["bank.example"])
-        let target = try adapter.readyTarget(service, exclusions: exclusions)
+        let target = try await adapter.readyTarget(service, exclusions: exclusions)
         adapter.onPrepare = { adapter.webLookup = .webContent([url("https://bank.example/")]) }
         let receipt = await service.deliver("Hallo", to: target, deliveryID: UUID(), exclusions: exclusions)
         #expect(receipt.outcome == .failed)

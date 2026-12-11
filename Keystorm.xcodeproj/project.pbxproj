@@ -800,7 +800,7 @@
 			repositoryURL = "https://github.com/ml-explore/mlx-swift-lm";
 			requirement = {
 				kind = revision;
-				revision = 48114eedf3c3d4a682a6b1d644cc5af5c2945d10;
+				revision = ca661dc6885f8603e911746838b60d312439a368;
 			};
 		};
 		473C4C833084AE9200C1B90E /* XCRemoteSwiftPackageReference "swift-transformers" */ = {

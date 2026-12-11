@@ -2,6 +2,39 @@
 
 ## Measured results
 
+### December 11, 2026 · Live dictation
+
+The paced Release comparison used ten warm takes per mode, four first-use
+cases and one longer Clean take. All 25 preserved the complete audio and
+inserted once into the test field. Each Clean take completed automatic cleanup.
+The benchmark observed the published HUD transcript about every 100 ms.
+
+| Warm Clean, median / p95 | Earlier | Updated |
+| --- | ---: | ---: |
+| First published text | 906 / 1,005 ms | 405 / 505 ms |
+| Longest display gap per take | 3,098 / 3,103 ms | 900 / 1,004 ms |
+| Text changes per eight-second take | 4 / 5 | 14 / 16 |
+| Finish to ready with delivery | 464 / 525 ms | 420 / 701 ms |
+| Seconds of preview audio decoded per second recorded | 1.67 / 2.35 | 3.32 / 3.90 |
+
+With ten observations, p95 is the slowest take. The 701 ms take spent 512 ms
+generating cleaned text. The other nine took 378–483 ms end to end. In the
+30-pass accelerated component comparison, warm Finish to Clean was 360 / 380 ms
+versus 413 / 440 ms previously. All four fixed budgets passed. The earlier run
+used AC and this run used battery. Both had nominal thermal endpoints and
+Low Power Mode off. The timed fixtures use synthetic speech and a controlled
+receiver. Physical microphone, display paint and delivery to another app need
+separate measurements.
+
+A second 25-take run on the same Release executable also passed the live-word,
+audio-retention and delivery checks. Thermal state went from fair to nominal.
+Across the two runs, warm Clean Finish took 412 ms median and 725 ms p95.
+Three of the 20 warm Clean recordings took 701–730 ms, including 512–543 ms
+of cleanup generation. All 40 warm outputs matched the earlier build. Across
+all 50 recordings the largest gap between displayed text changes was 1.50 s.
+
+### November 6, 2026 · Development baseline
+
 The November 6, 2026 development run used an uninstrumented Release build on an
 M5 MacBook Air with 16 GiB, Xcode 27, and the installed pinned speech and text
 models. The component test completed 102 functional passes without failures,
@@ -85,11 +118,20 @@ state. Cancellation and invalid or incomplete generation do not retry. Existing
 output and protected-content checks remain in place.
 
 `transformGenerationMicroseconds` includes matcher checkout/reset and any retry;
-complete Finish timing is the unchanged qualification metric. The pinned
-upstream structural fast-forward path remains disabled because it omits a
-sampled token from model history. Its strict reproduction test is retained.
+complete Finish timing is the qualification metric. MLX Swift LM 3.33.0
+preserves the sampled token in the upstream structural fast-forward path, as
+checked by `GuidedGenerationHistoryTests`. Production uses ordinary
+grammar-masked sampling.
 
 ## Reproduce the component and coordinator measurements
+
+The December 11 processing-cue measurement on the M5 MacBook Air used 30 warm
+component passes and 24 paced coordinator takes. Warm Clean Finish-to-ready
+was 464 ms median and 525 ms p95. All 24 takes delivered once. The longest
+within-take text-update gap on warm Clean was 3.10 seconds at p95. The local
+report also covers cold starts, sustained inference, idle residency, capture
+integrity and the native floating panel. The raw report stays local in
+`Release/Benchmarks/2026-12-11-dictation-cue/report.md`.
 
 Use native Xcode testing with the **Keystorm Release Benchmarks** scheme and
 **My Mac** destination. The benchmark target is separate from Debug-only
@@ -114,6 +156,22 @@ override `KEYSTORM_FINISH_LATENCY_OUTPUT` to preserve distinct runs.
 `KEYSTORM_COORDINATOR_LATENCY_COUNT` and `KEYSTORM_COORDINATOR_LATENCY_OUTPUT`
 configure the coordinator series. Cold and prewarmed-first passes remain
 separate from warm percentile gates.
+
+Run `bash Release/verify_live_preview.sh` for one warm pass per mode or
+`TEST_RUNNER_KEYSTORM_COORDINATOR_LATENCY_COUNT=10 bash Release/verify_live_preview.sh`
+for a full comparison with the installed models. The short fixture plays eight seconds of speech at recording
+speed, including one take started during cleanup warm-up. A separate Clean
+take speaks four sentences across the 15-second saved-transcription boundary.
+The benchmark samples the transcript displayed by the HUD at 100 ms intervals,
+saves every input frame, and checks that Finish inserts once into the test field.
+Every Clean take must complete its automatic transform.
+
+The verifier checks for newly recognized words throughout each take. Changes to
+punctuation or capitalization alone cannot advance it. The short test uses a
+separate full-clip recognition pass for approximate acoustic word times. The
+long test tracks words unique to each sentence. To recheck a saved coordinator
+report, run `bash Release/verify_live_preview.sh --report /path/to/coordinator.json`.
+All text observations in these reports come from the synthesized benchmark fixtures.
 
 The component fixture setup pauses 2 ms per 100 ms audio block. Feed pacing is
 recorded in the report and must match between compared runs, even though setup

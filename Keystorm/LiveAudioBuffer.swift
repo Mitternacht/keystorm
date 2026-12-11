@@ -33,6 +33,8 @@ final class LiveAudioBuffer: @unchecked Sendable {
     private struct Admission {
         var accepting = true
         var pendingFrames: Int64 = 0
+        var pendingPrerollFrames: Int64 = 0
+        var receivedPreroll = false
         var peakPendingFrames: Int64 = 0
         var firstSampleTime: Int64?
         var expectedSampleTime: Int64?
@@ -53,6 +55,7 @@ final class LiveAudioBuffer: @unchecked Sendable {
     private let format: AVAudioFormat
     private let intervalID: UUID
     private let maximumPendingFrames: Int64
+    private let maximumPrerollFrames: Int64
     private let usableFormat: Bool
     /// Receives each processed buffer's loudness for the HUD level meter.
     private let levelMeter: InputLevelMeter
@@ -82,6 +85,7 @@ final class LiveAudioBuffer: @unchecked Sendable {
         self.levelMeter = levelMeter
         usableFormat = format.sampleRate.isFinite && (8_000...192_000).contains(format.sampleRate)
             && (1...8).contains(format.channelCount)
+        maximumPrerollFrames = usableFormat ? Int64(format.sampleRate * MicrophonePreroll.maximumSeconds) : 0
         maximumPendingFrames = usableFormat ? max(1, Int64(format.sampleRate * 0.75)) : 0
         monoFormat = usableFormat ? AVAudioFormat(standardFormatWithSampleRate: format.sampleRate, channels: 1) : nil
         normalizedFormat = usableFormat ? AVAudioFormat(commonFormat: .pcmFormatFloat32,
@@ -112,18 +116,31 @@ final class LiveAudioBuffer: @unchecked Sendable {
                 state.issue = "Live preview restarted after an audio discontinuity."
             }
             state.expectedSampleTime = next.partialValue
-            guard frames <= maximumPendingFrames, state.pendingFrames <= maximumPendingFrames - frames else {
+            // The retained head arrives in one burst. Reserve its own bounded allowance
+            // so the first real-time callback can follow without dropping either stream.
+            let limit = timestamp.isPreroll ? maximumPrerollFrames : maximumPendingFrames
+            let pending = timestamp.isPreroll ? state.pendingPrerollFrames : state.pendingFrames - state.pendingPrerollFrames
+            guard frames <= limit, pending <= limit - frames else {
                 drop(&state, message: "Live preview dropped audio because its bounded queue was full.")
                 return
             }
             let ticket = Ticket(epoch: state.epoch, sequence: state.sequence,
                 relativeStart: Double(relative.partialValue) / format.sampleRate, frames: frames)
             state.pendingFrames += frames
+            if timestamp.isPreroll {
+                state.pendingPrerollFrames += frames
+                state.receivedPreroll = true
+            }
             state.peakPendingFrames = max(state.peakPendingFrames, state.pendingFrames)
             // Schedule under the short admission lock so close is ordered after accepted work.
             queue.async { [self, buffer] in
                 autoreleasepool {
-                    defer { admission.withLock { $0.pendingFrames -= frames } }
+                    defer {
+                        admission.withLock {
+                            $0.pendingFrames -= frames
+                            if timestamp.isPreroll { $0.pendingPrerollFrames -= frames }
+                        }
+                    }
                     guard admission.withLock({ $0.accepting && $0.epoch == ticket.epoch }) else { return }
                     if processedEpoch != ticket.epoch { reset(epoch: ticket.epoch, start: ticket.relativeStart) }
                     do {
@@ -145,12 +162,12 @@ final class LiveAudioBuffer: @unchecked Sendable {
         }
     }
 
-    func snapshot(after sequence: Int64) async -> LiveAudioWindow? {
+    func snapshot(after sequence: Int64, minimumSamples: Int = 12_800) async -> LiveAudioWindow? {
         await withCheckedContinuation { continuation in
             queue.async { [self] in
                 let state = admission.withLock { $0 }
                 guard state.accepting, processedEpoch == state.epoch, processedSequence > sequence,
-                      ring.count >= 12_800 else { continuation.resume(returning: nil); return }
+                      ring.count >= minimumSamples else { continuation.resume(returning: nil); return }
                 let samples = ring.ownedSamples()
                 let end = sourceStart + Double(convertedFrames) / 16_000
                 let value = LiveAudioWindow(intervalID: intervalID, sequence: processedSequence,
@@ -169,7 +186,7 @@ final class LiveAudioBuffer: @unchecked Sendable {
             queue.async { [self] in
                 let state = admission.withLock { $0 }
                 continuation.resume(returning: LiveAudioDiagnostics(pendingFrames: state.pendingFrames,
-                    peakPendingFrames: state.peakPendingFrames, maximumPendingFrames: maximumPendingFrames,
+                    peakPendingFrames: state.peakPendingFrames, maximumPendingFrames: maximumPendingFrames + (state.receivedPreroll ? maximumPrerollFrames : 0),
                     retainedSamples: ring.count, scratchBufferAllocations: scratchBufferAllocations,
                     droppedBuffers: state.droppedBuffers,
                     discontinuityCount: state.discontinuities, issue: state.issue, isClosed: !state.accepting))

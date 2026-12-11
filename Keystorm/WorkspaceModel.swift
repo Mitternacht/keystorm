@@ -242,6 +242,7 @@ final class WorkspaceModel {
     @ObservationIgnored private var tailTranscriptionToken: UUID?
     @ObservationIgnored private var speechPhaseReady = true
     @ObservationIgnored private var livePreviewTask: Task<Void, Never>?
+    @ObservationIgnored var isLivePreviewVisible: @MainActor () -> Bool = { false }
     @ObservationIgnored private var progressiveTranscriptionRequested = false
     /// What each recently transcribed segment heard just past its right edge, so the next segment can recover a word
     /// both windows left to the other. Memory only: a miss means the word is simply not recovered.
@@ -291,13 +292,19 @@ final class WorkspaceModel {
 
     @ObservationIgnored private let modelDirectoryOverride: URL?
     @ObservationIgnored private let textPrewarmLoader: TextPrewarmController.Prewarm?
-    /// `textPrewarmLoader` replaces the installed-model warm-up, so tests can use a fake.
+    /// Turns the microphone on at the dictation shortcut. Nil in tests and wherever capture is injected.
+    @ObservationIgnored private let microphonePreroll: MicrophonePreroll?
+
+    /// `textPrewarmLoader` replaces the installed-model warm-up, so tests can use a fake. `microphonePreroll` is
+    /// only for the app itself: its armed microphone becomes the next take's source.
     init(root: URL? = nil, modelDirectory: URL? = nil, textPrewarmLoader: TextPrewarmController.Prewarm? = nil,
-         capture: AudioCapture? = nil) {
+         capture: AudioCapture? = nil, microphonePreroll: MicrophonePreroll? = nil) {
         storageRoot = root
         modelDirectoryOverride = modelDirectory
         self.textPrewarmLoader = textPrewarmLoader
-        self.capture = capture ?? AudioCapture()
+        let preroll = capture == nil ? microphonePreroll : nil
+        self.microphonePreroll = preroll
+        self.capture = capture ?? AudioCapture(sourceFactory: { preroll?.takeArmedSource() ?? EngineCaptureSource() })
     }
 
     /// Default startup reads indexed headers only; full loading is explicit legacy maintenance.
@@ -333,6 +340,7 @@ final class WorkspaceModel {
             for model in ModelCatalog.models where model.installable {
                 if await localInference.isInstalled(model) { installedModelIDs.insert(model.id) }
             }
+            if !installedModelIDs.contains(ModelCatalog.primaryText.id) { await localInference.removeOrphanedTextPrefixes() }
             store = localStore
             inference = localInference
             if let textPrewarmLoader {
@@ -526,6 +534,9 @@ final class WorkspaceModel {
 
     func selectHistoryRecording(_ handle: DictationRecordingHandle) async throws {
         try Task.checkCancellation()
+        guard !deletedDictationSessionIDs.contains(handle.sessionID) else {
+            throw KeystormError.message("This saved recording is no longer available.")
+        }
         if learningDictionary?.isClassifying == true {
             learningDictionary?.cancelPendingClassification()
             await cancelProcessing()
@@ -556,6 +567,7 @@ final class WorkspaceModel {
                 hydration.cancel()
             }
             guard historySelectionToken == token, !Task.isCancelled, !terminating,
+                  !deletedDictationSessionIDs.contains(handle.sessionID),
                   !isRecording, !isCaptureTransitioning, !isEditingRecording, !changingSession, !isBusy else {
                 throw CancellationError()
             }
@@ -789,14 +801,15 @@ final class WorkspaceModel {
         speechPhaseReady = false
         let previousWork = workTask
         // Short speech work and a text prewarm already in flight finish instead of being
-        // cancelled: cancelling a request ends the worker and both resident models, and the
-        // next dictation would start cold. The live loop waits on `teardown` below.
+        // cancelled: a cancelled request only drains, and one that outlives its grace ends the
+        // worker and both resident models. The live loop waits on `teardown` below.
         if workKind == .general { previousWork?.cancel() }
         let previousTeardown = phaseTeardownTail
         let teardown = Task {
             await previousTeardown?.value
             await previousWork?.value
-            // A request cancelled in flight has already ended the worker; otherwise it keeps its lease.
+            // A request cancelled in flight drains in the worker (or ended it past its grace); otherwise the
+            // worker keeps its lease.
             await inference.finishTextJob()
         }
         phaseTeardownTail = teardown
@@ -850,7 +863,8 @@ final class WorkspaceModel {
             }
             recordingHUDSession = RecordingHUDSession(sessionID: id, intervalID: intervalID,
                 title: "\(take.intent == .addMaterial ? "Add material" : "Edit brief") · \(take.targetSection.title)",
-                hasSpeechModel: installedModelIDs.contains(selectedSpeechModelID), takeID: take.id)
+                hasSpeechModel: installedModelIDs.contains(selectedSpeechModelID), takeID: take.id,
+                isDictation: finishMode != nil)
             refreshRecordingHUDCoverage(sessionID: id)
             recordPerformance(kind: "capture.engineStart", milliseconds: requestedAt.duration(to: .now).milliseconds)
             try await mutate(id) { session in
@@ -861,6 +875,12 @@ final class WorkspaceModel {
             changingCapture = false
             isBusy = workTask != nil
             activity = "Recording locally; finishing previous model phase"
+            // An idle cleanup warm-up may already be loading when the shortcut is pressed.
+            // Dictation can show provisional speech while that work owns the main worker.
+            if finishMode != nil, workKind == .textPrewarm {
+                speechPhaseReady = true
+                startLiveTranscription(sessionID: id, intervalID: intervalID, epoch: epoch)
+            }
             // Starting and stopping the microphone must not wait for model teardown.
             // Only progressive inference waits for the previous process/phase to exit.
             Task { @MainActor [weak self] in
@@ -869,6 +889,9 @@ final class WorkspaceModel {
                 if self.captureEpoch == epoch { self.phaseTeardownTail = nil }
                 guard self.captureEpoch == epoch, self.recordingSessionID == id,
                       self.capture.isRecording, !self.terminating else { return }
+                // The early dictation loop already publishes while a startup preload drains.
+                // A memory RPC here would compete with its first regular speech request.
+                if self.speechPhaseReady { return }
                 let memory = await inference.memorySnapshot()
                 guard self.captureEpoch == epoch, self.recordingSessionID == id,
                       self.capture.isRecording, !self.terminating else { return }
@@ -878,7 +901,8 @@ final class WorkspaceModel {
             }
         } catch {
             self.error = error.localizedDescription
-            if capture.isRecording { try? await capture.pause() }
+            // An interruption may have cleared isRecording while its writer is still draining.
+            try? await capture.pause()
             await flushCommits(mailbox, sessionID: id)
             if let pending = session(id) {
                 let closure = CaptureClosure(session: pending, intervalID: intervalID,
@@ -944,6 +968,11 @@ final class WorkspaceModel {
         captureMailbox = nil
         // Tail transcription starts after the recorder has drained. Preparing an edit remains deliberate.
         if installedModelIDs.contains(selectedSpeechModelID) {
+            // Short dictation gets one saved-audio pass at Finish, including when Finish pauses capture.
+            guard session(id)?.dictation == nil || recordingHUDPausedElapsed >= LivePreviewPacing.shortDictationSeconds else {
+                scheduleSpeechIdleRelease()
+                return
+            }
             let previousWork = workTask
             let intervalID = recordingHUDSession?.intervalID
             Task { @MainActor [weak self] in
@@ -1112,17 +1141,19 @@ final class WorkspaceModel {
         guard livePreviewTask == nil, let inference,
               let model = ModelCatalog.models.first(where: { $0.id == selectedSpeechModelID }),
               installedModelIDs.contains(model.id) else { return }
+        let isDictation = recordingHUDSession?.snapshot.isDictation == true
         livePreviewTask = Task { @MainActor [weak self] in
             guard let self else { return }
             var sequence: Int64 = 0
             var receivedFirstText = false
             var previousDiscontinuities: Int64 = 0
             var retryAfter = ContinuousClock.now
+            var nextPreviewAt = ContinuousClock.now
             var lastPreviewDecode: Duration = .zero
-            var incrementalPreview = IncrementalPreviewTranscript()
+            var incrementalPreview = IncrementalPreviewTranscript(isDictation: isDictation)
             // Load concurrently with capture, before the first durable segment exists.
             if !Task.isCancelled, self.liveCaptureMatches(id, intervalID: intervalID, epoch: epoch), self.workTask == nil {
-                await self.performLiveWork("Preparing live transcription", clearsError: false) {
+                await self.performLiveWork("Preparing live transcription", clearsError: false, kind: .speechPreparation) {
                     do {
                         let started = ContinuousClock.now
                         try await inference.prepareSpeech(model: model)
@@ -1135,16 +1166,19 @@ final class WorkspaceModel {
                 }
             }
             while !Task.isCancelled, self.liveCaptureMatches(id, intervalID: intervalID, epoch: epoch) {
-                if self.workTask != nil || self.changingCapture {
+                if !self.canDecodePreview(isDictation: isDictation) || self.changingCapture {
                     do { try await Task.sleep(for: .milliseconds(100)) } catch { break }
                     continue
                 }
                 let cycleStarted = ContinuousClock.now
-                if cycleStarted >= retryAfter,
-                   let window = await self.capture.liveWindow(after: sequence),
+                let elapsed = self.recordingTakeElapsedBeforeInterval + self.capture.elapsed
+                if cycleStarted >= max(retryAfter, nextPreviewAt),
+                   self.isLivePreviewVisible(),
+                   let window = await self.capture.liveWindow(after: sequence, minimumSamples: isDictation ? 4_800 : 12_800),
                    self.liveCaptureMatches(id, intervalID: intervalID, epoch: epoch),
-                   window.intervalID == intervalID, self.workTask == nil, !Task.isCancelled {
-                    sequence = window.sequence
+                   self.isLivePreviewVisible(),
+                   window.intervalID == intervalID, self.canDecodePreview(isDictation: isDictation), !Task.isCancelled {
+                    var attemptedDecode = false
                     if window.discontinuityCount != previousDiscontinuities {
                         previousDiscontinuities = window.discontinuityCount
                         self.recordingHUDSession?.clearPreview()
@@ -1152,60 +1186,88 @@ final class WorkspaceModel {
                             self.reportPreviewFailure(issue, sessionID: id, intervalID: intervalID, epoch: epoch)
                         }
                     }
-                    await self.performLiveWork("Updating live transcript", clearsError: false) {
+                    let plan = incrementalPreview.plan(for: window)
+                    let duringWarmup = self.workKind == .textPrewarm
+                    let decode: @MainActor () async -> Void = {
                         do {
                             let started = ContinuousClock.now
-                            let plan = incrementalPreview.plan(for: window)
-                            let preview = try await LivePreviewPacing.measureAttempt(
+                            let preview: LiveSpeechPreviewResult? = try await LivePreviewPacing.measureAttempt(
                                 recordDuration: { lastPreviewDecode = $0 }
                             ) {
-                                try await inference.transcribePreview(samples: plan.window.samples, model: model)
+                                if duringWarmup {
+                                    return try await inference.transcribePreviewDuringWarmup(samples: plan.window.samples, model: model)
+                                }
+                                return try await inference.transcribePreview(samples: plan.window.samples, model: model)
                             }
+                            guard let preview else { return }
+                            attemptedDecode = true
                             try Task.checkCancellation()
                             guard self.liveCaptureMatches(id, intervalID: intervalID, epoch: epoch) else { return }
                             self.recordPerformance(kind: "speech.preview", milliseconds: started.duration(to: .now).milliseconds)
                             self.recordPerformance(kind: "speech.previewLag", milliseconds: max(0, self.capture.elapsed - window.endTime) * 1_000)
-                            if !receivedFirstText, !preview.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                receivedFirstText = true
-                                if let requested = self.recordingRequestStartedAt {
-                                    self.recordPerformance(kind: "speech.firstLiveText", milliseconds: requested.duration(to: .now).milliseconds)
-                                }
-                            }
                             self.recordPerformance(kind: "speech.previewAudio", milliseconds: Double(plan.window.samples.count) / 16)
                             self.recordPerformance(kind: "speech.previewAvailableAudio", milliseconds: Double(window.samples.count) / 16)
                             guard let merged = incrementalPreview.accept(text: preview.text, words: preview.words, plan: plan) else {
-                                // Keep the prior bounded display until the next full-ring retry.
+                                // Keep the previous words while a wider window resolves the overlap.
                                 return
                             }
+                            let previousText = self.recordingHUDSnapshot?.transcript
                             self.recordingHUDSession?.receivedPreview(text: merged.text, words: merged.words,
                                 startTime: self.recordingTakeElapsedBeforeInterval + merged.startTime,
                                 endTime: self.recordingTakeElapsedBeforeInterval + merged.endTime)
                             self.recordingHUDSnapshot = self.recordingHUDSession?.snapshot
+                            if let text = self.recordingHUDSnapshot?.transcript, !text.isEmpty, text != previousText {
+                                let now = ContinuousClock.now
+                                if duringWarmup {
+                                    self.recordPerformance(kind: "speech.previewPublishedDuringWarmup", milliseconds: started.duration(to: now).milliseconds)
+                                }
+                                self.recordPerformance(kind: "speech.previewPublished", milliseconds: started.duration(to: now).milliseconds)
+                                if !receivedFirstText, let requested = self.recordingRequestStartedAt {
+                                    self.recordPerformance(kind: "speech.firstLiveText", milliseconds: requested.duration(to: now).milliseconds)
+                                    receivedFirstText = true
+                                }
+                            }
                         } catch is CancellationError { }
                         catch {
+                            if duringWarmup { return }
+                            attemptedDecode = true
                             self.reportPreviewFailure(error.localizedDescription, sessionID: id, intervalID: intervalID, epoch: epoch)
                             retryAfter = .now.advanced(by: .seconds(2))
                         }
                     }
+                    if duringWarmup {
+                        await decode()
+                    } else {
+                        await self.performLiveWork("Updating live transcript", clearsError: false, action: decode)
+                    }
+                    if attemptedDecode {
+                        sequence = window.sequence
+                        nextPreviewAt = cycleStarted.advanced(by: LivePreviewPacing.interval(sequence: sequence,
+                            lastDecode: lastPreviewDecode, decodedSamples: plan.window.samples.count, isDictation: isDictation,
+                            recovering: incrementalPreview.needsDictationRetry))
+                    }
                 }
                 guard !Task.isCancelled, self.liveCaptureMatches(id, intervalID: intervalID, epoch: epoch) else { break }
-                // After the first live window, a Clean or Email take warms the text model once.
-                // It holds the lane like any job, so previews wait instead of overlapping it.
-                if sequence > 0 { self.startTextPrewarmIfDue(epoch: epoch) }
-                if self.progressiveTranscriptionRequested, self.workTask == nil {
+                // Clean and Email prewarm after 0.8 seconds of audio even with no visible preview.
+                if self.capture.elapsed >= 0.8 { self.startTextPrewarmIfDue(epoch: epoch) }
+                if self.progressiveTranscriptionRequested, self.workTask == nil,
+                   !isDictation || elapsed >= LivePreviewPacing.shortDictationSeconds {
                     self.progressiveTranscriptionRequested = false
                     // One saved core per turn prevents either lane from starving the other.
                     await self.performLiveWork("Reconciling saved audio", clearsError: true) {
                         try await self.runTranscription(id, retryIncomplete: false, maximumCores: 1)
                     }
                 }
-                // Aim for two updates/second, without catch-up jobs or overlapping inference, and
-                // back off on a slow Mac so previews never take more than half of the worker.
-                let next = cycleStarted.advanced(by: LivePreviewPacing.interval(sequence: sequence, lastDecode: lastPreviewDecode))
-                let remaining = ContinuousClock.now.duration(to: next)
-                do { try await Task.sleep(for: max(.milliseconds(20), remaining)) } catch { break }
+                // Poll capture and visibility even while the next decode is deferred.
+                let pollingInterval = self.capture.elapsed < 0.8 || (isDictation && self.isLivePreviewVisible())
+                    ? LivePreviewPacing.firstWindowInterval : .milliseconds(250)
+                do { try await Task.sleep(for: pollingInterval) } catch { break }
             }
         }
+    }
+
+    func canDecodePreview(isDictation: Bool) -> Bool {
+        workTask == nil || (isDictation && workKind == .textPrewarm)
     }
 
     private func liveCaptureMatches(_ id: UUID, intervalID: UUID, epoch: UUID) -> Bool {
@@ -1223,7 +1285,8 @@ final class WorkspaceModel {
         // During live capture, one scheduler alternates the newest preview with saved-audio work.
         guard livePreviewTask == nil else { return }
         guard !terminating, speechPhaseReady, workTask == nil, !changingCapture, let inference,
-              installedModelIDs.contains(selectedSpeechModelID), recordingSessionID == id, isRecording else { return }
+              installedModelIDs.contains(selectedSpeechModelID), recordingSessionID == id, isRecording,
+              session(id)?.dictation == nil || recordingHUDElapsed >= LivePreviewPacing.shortDictationSeconds else { return }
         Task { @MainActor [weak self] in
             guard let self, self.workTask == nil else { return }
             await self.performWork("Transcribing saved audio", kind: .speech) {
@@ -1255,17 +1318,30 @@ final class WorkspaceModel {
         return (window, hasRightContext)
     }
 
+    static func shortDictationWindow(_ segments: [AudioSegment], pending: [AudioSegment]) -> [AudioSegment]? {
+        guard (2...3).contains(segments.count), segments.map(\.id) == pending.map(\.id),
+              let first = segments.first, let last = segments.last,
+              last.endTime - first.startTime < LivePreviewPacing.shortDictationSeconds,
+              segments.reduce(0, { $0 + $1.duration }) < LivePreviewPacing.shortDictationSeconds,
+              zip(segments, segments.dropFirst()).allSatisfy({ left, right in
+                  left.intervalID == right.intervalID && abs(left.endTime - right.startTime) <= 1 / left.sampleRate
+              }) else { return nil }
+        return segments
+    }
+
     /// Durably registers speech work before inference; retries reconcile any earlier
     /// failed transition through mutate's dirty-session checkpoint policy.
     func recordTranscriptionJob(_ job: ProcessingJob, sessionID: UUID) async throws {
-        try await mutate(sessionID, incrementalTranscription: true) { $0.jobs.append(job) }
+        try await mutate(sessionID, incrementalTranscription: true, forceTranscriptionCheckpoint: job.inputIDs.count > 1) {
+            $0.jobs.append(job)
+        }
     }
 
     func recordTranscriptionResult(_ output: TranscriptRevision, source: AudioSegment,
                                    job: ProcessingJob, sessionID: UUID,
                                    automaticRevisions: [TranscriptRevision] = [],
                                    automaticPatches: [CorrectionPatch] = []) async throws {
-        try await mutate(sessionID, incrementalTranscription: true) { session in
+        try await mutate(sessionID, incrementalTranscription: true, forceTranscriptionCheckpoint: job.inputIDs.count > 1) { session in
             session.transcripts.append(output)
             session.transcripts.append(contentsOf: automaticRevisions)
             session.corrections.append(contentsOf: automaticPatches)
@@ -1284,6 +1360,48 @@ final class WorkspaceModel {
         }
     }
 
+    private func transcribeShortDictation(_ segments: [AudioSegment], sessionID id: UUID,
+                                          model: ModelDescriptor, configuration: ProcessingConfiguration,
+                                          inference: InferenceWorkerClient, store: SessionStore, directory: URL) async throws -> Bool {
+        guard let first = segments.first, let last = segments.last else { return false }
+        for segment in segments { _ = try await store.audioURL(for: segment, in: id) }
+        var job = ProcessingJob(stage: .transcription, status: .running, inputIDs: segments.map(\.id),
+                                configurationID: configuration.id, totalUnits: 1)
+        try await recordTranscriptionJob(job, sessionID: id)
+        do {
+            let started = ContinuousClock.now
+            let result = try await inference.transcribeWindow(segments: segments, directory: directory, model: model)
+            recordPerformance(kind: "speech.window", milliseconds: started.duration(to: .now).milliseconds)
+            try Task.checkCancellation()
+            if result.transcript.isComplete,
+               !result.words.isEmpty || result.transcript.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               result.words.allSatisfy({ $0.startTime.isFinite && $0.endTime.isFinite && $0.endTime >= $0.startTime &&
+                   $0.startTime >= first.startTime - 0.5 && $0.endTime <= last.endTime + 0.5 }) {
+                job.status = .completed
+                job.completedUnits = 1
+                try await recordTranscriptionResult(result.transcript, source: first, job: job, sessionID: id)
+                return true
+            }
+            job.status = .incomplete
+            job.error = "Speech timing needs per-segment reconciliation."
+            try await updateShortTranscriptionJob(job, sessionID: id)
+            return false
+        } catch {
+            job.status = Task.isCancelled ? .cancelled : .failed
+            job.error = error.localizedDescription
+            try? await updateShortTranscriptionJob(job, sessionID: id)
+            throw error
+        }
+    }
+
+    private func updateShortTranscriptionJob(_ job: ProcessingJob, sessionID: UUID) async throws {
+        try await mutate(sessionID, incrementalTranscription: true, forceTranscriptionCheckpoint: true) { session in
+            if let index = session.jobs.firstIndex(where: { $0.id == job.id && $0.status == .running }) {
+                session.jobs[index] = job
+            }
+        }
+    }
+
     private func runTranscription(_ id: UUID, retryIncomplete: Bool, maximumCores: Int = .max) async throws {
         guard let inference, let store, let model = ModelCatalog.models.first(where: { $0.id == selectedSpeechModelID }) else { throw KeystormError.message("Choose a local speech model.") }
         let configuration = try await inference.configuration(for: model)
@@ -1295,6 +1413,13 @@ final class WorkspaceModel {
             attempted.formUnion(initial.jobs.filter { $0.stage == .transcription && ($0.status == .failed || $0.status == .incomplete) }.flatMap(\.inputIDs))
         }
         let candidates = initial.availableSegments.filter { !attempted.contains($0.id) }
+        if retryIncomplete, initial.dictation != nil, recordingSessionID != id,
+           let window = Self.shortDictationWindow(initial.availableSegments, pending: candidates),
+           initial.currentTranscripts.allSatisfy({ $0.isComplete }),
+           try await transcribeShortDictation(window, sessionID: id, model: model, configuration: configuration,
+                                              inference: inference, store: store, directory: directory) {
+            return
+        }
         var processedCores = 0
         for core in candidates {
             if processedCores >= maximumCores {
@@ -1335,7 +1460,9 @@ final class WorkspaceModel {
                 // the best words it has (when their timings are sound) and says where speech may be missing.
                 if !canCrop {
                     if window.count > 1 {
+                        let repairStarted = ContinuousClock.now
                         let alone = try await inference.transcribeWindow(segments: [core], directory: directory, model: model)
+                        recordPerformance(kind: "speech.window", milliseconds: repairStarted.duration(to: .now).milliseconds)
                         try Task.checkCancellation()
                         let aloneValid = timingsAreValid(alone, in: [core])
                         if alone.transcript.isComplete, aloneValid,
@@ -2500,11 +2627,16 @@ final class WorkspaceModel {
     /// that is capturing, finishing or delivering is skipped, never forced. Deleted sessions leave memory
     /// after the store confirms, and their pending saves are cancelled first so a late save cannot revive them.
     func deleteDictationSessions(_ ids: [UUID]) async -> DictationDeletionResult {
+        await deleteDictationSessions(ids, cancelsHistorySelection: true)
+    }
+
+    private func deleteDictationSessions(_ ids: [UUID], cancelsHistorySelection: Bool,
+                                         emptyAudioDirectory: URL? = nil) async -> DictationDeletionResult {
         var result = DictationDeletionResult()
         guard let store, !terminating, !isDeletingDictationHistory else { return result }
         isDeletingDictationHistory = true
         defer { isDeletingDictationHistory = false }
-        cancelHistorySelection()
+        if cancelsHistorySelection { cancelHistorySelection() }
         var seen = Set<UUID>()
         for id in ids where seen.insert(id).inserted {
             guard !isDictationSessionInUse(id) else { result.skippedInUse += 1; continue }
@@ -2519,6 +2651,11 @@ final class WorkspaceModel {
             // Capture or a delivery may have claimed the session while its saves drained.
             guard !isDictationSessionInUse(id) else {
                 result.skippedInUse += 1
+                dirtyBriefSessionIDs.insert(id)
+                scheduleBriefSave(id)
+                continue
+            }
+            if let emptyAudioDirectory, !hasNoSavedAudio(in: id, directory: emptyAudioDirectory) {
                 dirtyBriefSessionIDs.insert(id)
                 scheduleBriefSave(id)
                 continue
@@ -2992,13 +3129,13 @@ final class WorkspaceModel {
             catch is CancellationError { }
             catch { self.error = error.localizedDescription }
             switch kind {
-            case .speech:
-                // Speech work never loads the text model. Cancelling a request in flight has
-                // already ended the worker; otherwise both resident models keep their normal lease.
+            case .speech, .speechPreparation:
+                // Speech work never loads the text model. A request cancelled in flight drains in the
+                // worker; both resident models keep their normal lease unless it outlived its grace.
                 await self.inference?.finishSpeechJob()
             case .general, .textPrewarm:
-                // A request cancelled in flight has already ended the worker, and the client ends
-                // it on a timeout or crash. A failure that left the worker healthy (a rejected
+                // A request cancelled in flight drains (the client ends the worker only past its grace),
+                // and the client ends it on a timeout or crash. A failure that left the worker healthy (a rejected
                 // transform, a validation error) keeps its models: unloading them would make
                 // the next dictation pay a cold start for an error that was not the worker's.
                 await self.inference?.finishTextJob()
@@ -3023,11 +3160,11 @@ final class WorkspaceModel {
     }
 
     /// Live-loop speech work. Pause stops the loop between jobs but lets a short request in
-    /// flight finish, because cancelling it ends the worker process and every resident model.
+    /// flight finish: there is nothing to gain from cancelling a job that is about to complete.
     /// Cancel, termination and a new capture still cancel the work itself through `workTask`.
-    private func performLiveWork(_ label: String, clearsError: Bool,
+    private func performLiveWork(_ label: String, clearsError: Bool, kind: WorkspaceWorkKind = .speech,
                                  action: @escaping @MainActor () async throws -> Void) async {
-        guard let task = beginWork(label, clearsError: clearsError, kind: .speech, action: action) else { return }
+        guard let task = beginWork(label, clearsError: clearsError, kind: kind, action: action) else { return }
         await task.value
     }
 
@@ -3044,8 +3181,8 @@ final class WorkspaceModel {
         return beginTextPrewarm(textPrewarm) != nil
     }
 
-    /// One text-model load per Clean or Email take, started by the live loop after its first
-    /// window. It takes the shared lane like any job, so it never overlaps a speech request,
+    /// One text-model load per Clean or Email take once the live loop has audio. It takes the
+    /// shared lane like any job, so it never overlaps a speech request,
     /// never runs during an install and never sets a user-visible error.
     private func startTextPrewarmIfDue(epoch: UUID) {
         guard let textPrewarm, textPrewarm.isArmed(for: epoch), workTask == nil, !terminating,
@@ -3068,6 +3205,21 @@ final class WorkspaceModel {
         }
     }
 
+    /// Loads the speech model into the worker once the app is idle after launch: it costs tens of MB and stays
+    /// loaded (the lease only unloads the text model). The first dictation then needs no process launch or speech
+    /// load, and the one-time Core ML compile after a macOS update (about 8 s, measured) happens here, unseen,
+    /// instead of during someone's first dictation. Quiet: never sets an error.
+    @discardableResult
+    func prepareSpeechModelInBackground() -> Bool {
+        guard installedModelIDs.contains(ModelCatalog.primarySpeech.id), let inference,
+              !isRecording, !isCaptureTransitioning, !isBusy, !initializing, !terminating, !isEditingRecording,
+              installTokens.isEmpty, workTask == nil else { return false }
+        return beginWork("Preparing the speech model", clearsError: false, allowsLearningAfter: false,
+                         kind: .speechPreparation) {
+            do { try await inference.prepareSpeech(model: ModelCatalog.primarySpeech) } catch { }
+        } != nil
+    }
+
     /// Explicit warm-up through the shared lane, for example before a timed Finish. Returns nil
     /// without any user-visible error when the lane is busy or the workspace is not ready.
     @discardableResult
@@ -3083,14 +3235,15 @@ final class WorkspaceModel {
         return result
     }
 
-    /// Finish needs the shared worker next. Speech work and a text prewarm already in flight
-    /// finish instead of being cancelled, because cancelling a request in flight ends the
-    /// worker process and both resident models. Returns false at the limit; the caller then
-    /// cancels whatever is still running, as before.
+    /// Finish needs the shared worker next. Speech work and a text prewarm already in flight finish instead of
+    /// being cancelled: they are about to complete, and a cancelled request still runs in the worker until its
+    /// grace ends. Model preparation gets the longer `limit`, including speech preparation that can compile
+    /// Core ML assets. Speech decoding gets `speechLimit`. Returns false when the applicable wait expires.
     @discardableResult
-    func joinModelWorkBeforeFinish(limit: Duration = TextPrewarmPolicy.finishJoinLimit) async -> Bool {
+    func joinModelWorkBeforeFinish(limit: Duration = TextPrewarmPolicy.finishJoinLimit,
+                                   speechLimit: Duration = TextPrewarmPolicy.finishSpeechJoinLimit) async -> Bool {
         let started = ContinuousClock.now
-        let deadline = started.advanced(by: limit)
+        let deadline = started.advanced(by: workKind == .speech ? min(limit, speechLimit) : limit)
         var waited = false
         defer {
             if waited {
@@ -3118,7 +3271,7 @@ final class WorkspaceModel {
         task?.cancel()
         await task?.value
         await phaseTeardownTail?.value
-        // A request cancelled in flight already ended the worker; otherwise it keeps its lease.
+        // A request cancelled in flight drains in the worker; it keeps its lease unless the job outlived its grace.
         await inference?.finishTextJob()
         // Idle models remain bounded by the worker's residency lease.
         if !isRecording { scheduleSpeechIdleRelease() }
@@ -3136,14 +3289,14 @@ final class WorkspaceModel {
         return session
     }
 
-    private func mutate(_ id: UUID, incrementalTranscription: Bool = false,
+    private func mutate(_ id: UUID, incrementalTranscription: Bool = false, forceTranscriptionCheckpoint: Bool = false,
                         captureClosure: CaptureClosure? = nil,
                         _ change: (inout VoiceSession) throws -> Void) async throws {
         guard !isEditingRecording else { throw KeystormError.message("Wait for the recording change to finish.") }
         guard let index = sessions.firstIndex(where: { $0.id == id }), let store else { throw KeystormError.message("The workspace is not ready.") }
         // A failed or still-pending earlier save can leave multiple transitions in
         // memory. Reconcile them with a full checkpoint before resuming small deltas.
-        let useTranscriptionDelta = incrementalTranscription && !dirtyBriefSessionIDs.contains(id)
+        let useTranscriptionDelta = incrementalTranscription && !forceTranscriptionCheckpoint && !dirtyBriefSessionIDs.contains(id)
         var copy = sessions[index]
         try change(&copy)
         if copy.transcripts != sessions[index].transcripts || copy.contexts != sessions[index].contexts ||
@@ -3357,6 +3510,8 @@ enum WorkspaceWorkKind {
     case general
     /// Speech-only work. It never loads the text model; Finish joins it while in flight.
     case speech
+    /// Loads speech weights and may compile Core ML assets before the first decode after an OS update.
+    case speechPreparation
     /// A best-effort text-model warm-up. Finish joins it; Cancel and termination cancel it.
     case textPrewarm
 }
@@ -3431,6 +3586,65 @@ extension WorkspaceModel {
 
 
 extension WorkspaceModel: DictationRecordingBackend {
+    func dictationArmMicrophone() {
+        // Without the speech model this Start fails anyway; the microphone stays off.
+        guard let microphonePreroll, store != nil, !terminating, !isRecording, !isCaptureTransitioning,
+              installedModelIDs.contains(ModelCatalog.primarySpeech.id) else { return }
+        #if DEBUG
+        // File-fed validation runs never open the microphone.
+        if (try? DebugAudioValidationConfiguration.configuration()) != nil { return }
+        #endif
+        microphonePreroll.arm()
+    }
+
+    func dictationDisarmMicrophone() { microphonePreroll?.disarm() }
+
+    func dictationDiscard(sessionID id: UUID) async -> Bool {
+        await discardDictation(sessionID: id)
+    }
+
+    private func discardDictation(sessionID id: UUID, emptyAudioDirectory: URL? = nil) async -> Bool {
+        // Unstructured on purpose: a cancelled caller (an abandoned Start) must still finish the delete.
+        await Task { @MainActor in
+            // A Start abandoned before any audio still has its recording marked Recording, which counts as in use.
+            for recording in self.session(id)?.dictation?.recordings ?? []
+            where [.recording, .paused, .processing].contains(recording.state) {
+                try? await self.dictationSave(DictationRecordingHandle(sessionID: id, takeID: recording.id),
+                                              state: .cancelled, revision: nil, delivery: nil, failure: nil)
+            }
+            return await self.deleteDictationSessionPatiently(id, emptyAudioDirectory: emptyAudioDirectory)
+        }.value
+    }
+
+    private func deleteDictationSessionPatiently(_ id: UUID, emptyAudioDirectory: URL?) async -> Bool {
+        for _ in 0..<4 {
+            if let emptyAudioDirectory, !hasNoSavedAudio(in: id, directory: emptyAudioDirectory) { return false }
+            let result = await deleteDictationSessions([id], cancelsHistorySelection: false,
+                                                       emptyAudioDirectory: emptyAudioDirectory)
+            if result.deleted > 0 { return true }
+            if result.failed > 0 || terminating { return false }
+            if let work = workTask { await work.value } else { try? await Task.sleep(for: .milliseconds(150)) }
+        }
+        return false
+    }
+
+    /// Start can be cancelled at the same time that a capture failure stops the microphone. Check the writer
+    /// and catalog before disposing of the session that never reached the coordinator.
+    func discardCancelledStartWithoutAudio(sessionID id: UUID) async {
+        if recordingSessionID == id, capture.isTransitioning { try? await capture.pause() }
+        await capturePauseTask?.value
+        await commitTail?.value
+        guard let store, session(id)?.segments.isEmpty == true,
+              let directory = try? await store.audioDirectory(id),
+              hasNoSavedAudio(in: id, directory: directory) else { return }
+        _ = await discardDictation(sessionID: id, emptyAudioDirectory: directory)
+    }
+
+    private func hasNoSavedAudio(in id: UUID, directory: URL) -> Bool {
+        session(id)?.segments.isEmpty == true &&
+            (try? FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty) == true
+    }
+
     func dictationBegin() async throws -> DictationRecordingHandle {
         try await dictationBegin(mode: .verbatim)
     }
@@ -3465,6 +3679,12 @@ extension WorkspaceModel: DictationRecordingBackend {
         await startRecording()
         pendingCaptureQuickMode = nil
         guard isRecording, let take = openTake else {
+            // Cancelled before any audio (Escape or a key chord while the microphone came up): leave no empty
+            // recording behind. The caller never received a handle to delete it with.
+            if Task.isCancelled {
+                Task { [weak self] in await self?.discardCancelledStartWithoutAudio(sessionID: id) }
+                throw CancellationError()
+            }
             throw KeystormError.message(error ?? "The microphone could not start. Check Microphone access in System Settings.")
         }
         guard dictationMetadata(DictationRecordingHandle(sessionID: id, takeID: take.id))?.state == .recording else {
@@ -3527,13 +3747,13 @@ extension WorkspaceModel: DictationRecordingBackend {
             throw KeystormError.message("The microphone has not stopped. Try Cancel again before starting another recording.")
         }
         tailTranscriptionToken = nil
-        // Cancelling a request in flight ends the worker and both warm models, so a preview or a
-        // warm-up that is about to finish gets a moment to do so. Whatever remains is cancelled.
+        // A preview or a warm-up that is about to finish gets a moment to do so. Whatever remains is
+        // cancelled; it drains in the worker, and only a job that outlives its grace ends the worker.
         await joinModelWorkBeforeFinish(limit: .seconds(1))
         await cancelProcessing()
         if openTake?.id == handle.takeID { await finishTake() }
-        try await dictationSave(handle, state: .cancelled, revision: nil, delivery: nil, failure: nil)
         dismissRecordingHUD()
+        try await saveStoppedDictation(handle)
     }
 
     private func selectDictation(_ handle: DictationRecordingHandle) throws {

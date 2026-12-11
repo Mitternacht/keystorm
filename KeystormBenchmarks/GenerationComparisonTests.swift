@@ -477,9 +477,11 @@ nonisolated private enum GenerationComparisonHarness {
             " Do not add an explanation."
         ]
         let system = DictationTransformPolicy.systemPrompt(for: .clean, context: nil)
-        let fixedTokens = try context.tokenizer.applyChatTemplate(messages: [
-            ["role": "system", "content": system], ["role": "user", "content": ""]
-        ], tools: nil, additionalContext: ["enable_thinking": false])
+        let fixedTokens = try LocalTextPrefixCache.commonBaseSystemTokens(for: .clean) { fixed in
+            try context.tokenizer.applyChatTemplate(messages: [
+                ["role": "system", "content": fixed], ["role": "user", "content": ""]
+            ], tools: nil, additionalContext: ["enable_thinking": false])
+        }
         var boundaries: [GenerationEligibilityBoundary] = []
         for (seedIndex, seed) in seeds.enumerated() {
             var candidate = seed.source
@@ -531,11 +533,12 @@ nonisolated private enum GenerationComparisonHarness {
         ]
         let input = try await context.processor.prepare(input: UserInput(messages: messages,
             additionalContext: ["enable_thinking": false]))
-        let fixedTokens = try context.tokenizer.applyChatTemplate(messages: [
-            ["role": "system", "content": system], ["role": "user", "content": ""]
-        ], tools: nil, additionalContext: ["enable_thinking": false])
         guard input.text.tokens.size <= request.configuration.inputLimit,
-              let prepared = try resources.prefix.prepare(input, systemTokens: fixedTokens, model: context.model) else {
+              let prepared = try resources.prefix.prepare(input, mode: .clean, system: system, model: context.model, tokenize: { fixed in
+                  try context.tokenizer.applyChatTemplate(messages: [
+                      ["role": "system", "content": fixed], ["role": "user", "content": ""]
+                  ], tools: nil, additionalContext: ["enable_thinking": false])
+              }) else {
             throw KeystormError.message("The production prefix must be reused for every comparison pass.")
         }
         var generationContext = context

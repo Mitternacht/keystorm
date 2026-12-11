@@ -27,7 +27,7 @@ final class AppInteractionController {
     /// Watches Escape only while a dictation is starting, recording or paused. `configure` creates the real one when
     /// shortcuts are started; tests assign a fake before `configure`.
     @ObservationIgnored var escapeWatcher: (any EscapeKeyWatching)?
-    @ObservationIgnored private var dictationHUD: DictationHUDController?
+    @ObservationIgnored private(set) var dictationHUD: DictationHUDController?
     @ObservationIgnored private weak var workspace: WorkspaceModel?
     @ObservationIgnored var showWorkspace: (@MainActor @Sendable () -> Void)?
     @ObservationIgnored private var configured = false
@@ -37,6 +37,8 @@ final class AppInteractionController {
     @ObservationIgnored private var recordingHUD: RecordingHUDController?
     @ObservationIgnored private var recordingHUDObservation: UUID?
     @ObservationIgnored private var preparedDictationMode: DictationQuickMode?
+    /// Set once the speech model was loaded in the background after launch.
+    @ObservationIgnored private var speechPrepared = false
     private(set) var readbackBlockRanges: [UUID: NSRange] = [:]
 
     /// Tests pass a shortcut manager with a private defaults suite so preferences never reach the real ones.
@@ -57,12 +59,15 @@ final class AppInteractionController {
         let flow = injectedDictation ?? DictationCoordinator(backend: workspace,
             preferences: DictationPreferences(defaults: .standard))
         dictation = flow
-        dictationHUD = DictationHUDController(coordinator: flow, showWorkspace: showWorkspace)
+        dictationHUD = DictationHUDController(coordinator: flow)
         recordingHUD = RecordingHUDController(onStop: { [weak self, weak workspace] in
             guard let self, let workspace else { return }
             if workspace.isRecording { self.perform(.toggleRecording) }
             else { workspace.dismissRecordingHUD() }
         }, onOpenBrief: { [weak self] in self?.perform(.showWorkspace) })
+        workspace.isLivePreviewVisible = { [weak self] in
+            self?.dictationHUD?.isPreviewVisible == true || self?.recordingHUD?.isPreviewVisible == true
+        }
         recordingHUDObservation = UUID()
         observeRecordingHUD()
         observeDictationWarmup()
@@ -263,6 +268,8 @@ final class AppInteractionController {
     /// to, so a release after a refused or finished take never starts another.
     private func handleDictationCommand(_ command: DictationGestureCommand) {
         guard let dictation else { return }
+        // Since 2026-12-09 measured from the physical key event (Carbon's own time), so it includes any
+        // main-thread stall before the press was handled; older samples started when the handler ran.
         workspace?.recordPerformance(kind: "hotkey-main-queue",
             milliseconds: Double(shortcuts.lastDispatchNanoseconds) / 1_000_000)
         switch command {
@@ -278,6 +285,10 @@ final class AppInteractionController {
             case .recording, .paused: dictation.finish()
             case .idle, .ready, .failed, .processing: break
             }
+        case .cancel:
+            // The start press was really a key chord (Fn+arrow): nothing is inserted and nothing is kept.
+            guard dictationAcceptsFinish, dictation.canCancel else { return }
+            dictation.discardAccidentalStart()
         }
     }
 
@@ -322,6 +333,11 @@ final class AppInteractionController {
                 self.observeDictationWarmup()
             }
         }
+        // The speech model first: small, kept loaded, and the only model every dictation needs.
+        if !speechPrepared, idle, workspace.prepareSpeechModelInBackground() {
+            speechPrepared = true
+            return
+        }
         if !installed || !mode.transformsOnFinish { preparedDictationMode = nil; return }
         if preparedDictationMode != mode, idle, workspace.prepareNextDictation(mode: mode) {
             preparedDictationMode = mode
@@ -334,19 +350,16 @@ final class AppInteractionController {
         guard let workspace, let generation = recordingHUDObservation else { return }
         var nextSnapshot: RecordingHUDSnapshot?
         var showDictation = false
-        var dictationElapsed = 0.0
         var nextCaptureStatus: DictationCaptureStatus?
         withObservationTracking {
             if let dictation {
                 _ = dictation.state; _ = dictation.message; _ = dictation.isTransitioning
                 _ = dictation.wantsRecordingHUD; _ = dictation.recordingHUDDismissed
+                _ = dictation.processingCueID
                 if let handle = dictation.handle { nextCaptureStatus = workspace.dictationCaptureStatus(handle) }
-                showDictation = dictation.wantsRecordingHUD && !dictation.recordingHUDDismissed && (dictation.hasActiveRecording ||
-                    (dictation.state == .ready && dictation.handle != nil) || dictation.state == .failed)
-                dictationElapsed = workspace.recordingHUDElapsed
             }
             nextSnapshot = workspace.recordingHUDSnapshot
-            if nextSnapshot != nil {
+            if nextSnapshot?.isDictation == false {
                 let seconds = max(0, Int(workspace.recordingHUDElapsed))
                 nextSnapshot?.elapsed = String(format: "%d:%02d", seconds / 60, seconds % 60)
             }
@@ -362,14 +375,18 @@ final class AppInteractionController {
         if let dictation {
             // A dismissed HUD stays hidden until the next Start, whatever changes after it.
             showDictation = dictation.wantsRecordingHUD && !dictation.recordingHUDDismissed && (dictation.hasActiveRecording ||
-                (dictation.state == .ready && dictation.handle != nil) || dictation.state == .failed)
+                dictation.state == .failed)
         }
-        if showDictation {
+        if let cueID = dictation?.processingCueID {
             recordingHUD?.hide()
-            dictationHUD?.update(elapsed: dictationElapsed, preview: nextSnapshot?.transcript ?? "")
+            dictationHUD?.showProcessing(cueID)
+        } else if showDictation {
+            recordingHUD?.hide()
+            let showsTranscript = dictation?.state == .recording || dictation?.state == .paused
+            dictationHUD?.update(preview: showsTranscript && nextSnapshot?.isDictation == true ? nextSnapshot?.transcript ?? "" : "")
         } else {
             dictationHUD?.hide()
-            if let nextSnapshot { recordingHUD?.update(nextSnapshot) }
+            if dictation?.hasActiveRecording != true, let nextSnapshot, !nextSnapshot.isDictation { recordingHUD?.update(nextSnapshot) }
             else { recordingHUD?.hide() }
         }
     }

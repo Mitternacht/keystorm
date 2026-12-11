@@ -197,8 +197,21 @@ private let keystormHotkeyHandler: EventHandlerUPP = { _, event, userData in
     let sink = Unmanaged<CarbonShortcutSink>.fromOpaque(userData).takeUnretainedValue()
     let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
     let accepted = pressed ? sink.gate.accept(id: identifier.id, pressed: true) : sink.gate.release(id: identifier.id)
-    if accepted { sink.deliver(identifier.id, pressed, DispatchTime.now().uptimeNanoseconds) }
+    if accepted {
+        sink.deliver(identifier.id, pressed,
+                     carbonEventUptimeNanoseconds(GetEventTime(event), now: DispatchTime.now().uptimeNanoseconds))
+    }
     return noErr
+}
+
+/// When the key actually moved. This handler runs on the main thread, so a busy Start (Accessibility calls in
+/// Chrome or Electron) delays it; stamping the delivery time made a quick tap look like a hold. Carbon's event time
+/// shares the uptime clock with `DispatchTime`. A missing or future stamp falls back to now.
+func carbonEventUptimeNanoseconds(_ eventTime: EventTime, now: UInt64) -> UInt64 {
+    guard eventTime.isFinite, eventTime > 0 else { return now }
+    let nanoseconds = eventTime * 1_000_000_000
+    guard nanoseconds < Double(now) else { return now }
+    return UInt64(nanoseconds)
 }
 
 typealias ShortcutRegistrationOperation = @MainActor (GlobalShortcut, ShortcutAction, inout EventHotKeyRef?) -> OSStatus
@@ -447,6 +460,11 @@ final class ShortcutManager {
         switch output {
         case .pressed(let time): handleDictationKey(pressed: true, at: time, enqueuedAt: nil)
         case .released(let time): handleDictationKey(pressed: false, at: time, enqueuedAt: nil)
+        case .cancelled:
+            // Only a press that started a take is undone; one that finished a take stays a finish.
+            guard gesture.abandonStart() else { return }
+            dispatchCount &+= 1
+            onDictationCommand?(.cancel)
         }
     }
 

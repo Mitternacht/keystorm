@@ -9,13 +9,25 @@ actor InferenceWorkerClient {
     private struct Pending {
         let generation: UUID
         let continuation: CheckedContinuation<InferenceWorkerReply, any Error>
+        let operation: InferenceWorkerOperation
         /// Memory and ping probes do not extend the model lease; real work does.
         let countsAsUse: Bool
         var timeout: Task<Void, Never>?
+        /// The caller stopped waiting (a new dictation cancelled learning, Finish gave up on a slow load). The worker
+        /// finishes the job and its reply is dropped, so a short job never costs the resident models. One that
+        /// outlives `abandonGrace` ends the worker, as every cancellation used to.
+        var abandoned = false
     }
 
     private let modelDirectory: URL
     private let executableURL: URL?
+    private let provisionalOnly: Bool
+    private var warmupSpeech: InferenceWorkerClient?
+    private var provisionalDecode: Task<LiveSpeechPreviewResult, any Error>?
+    private var warmupCleanup: Task<Void, Never>?
+    private var shutdownGeneration = UUID()
+    private var warmupMonitor: Task<Void, Never>?
+    private var peakWarmupFootprint: UInt64 = 0
     private let metadata: LocalInference
     private var worker: InferenceWorkerProcess?
     private var readerTask: Task<Void, Never>?
@@ -36,15 +48,22 @@ actor InferenceWorkerClient {
     private var unloadWhenIdle = false
     /// Warming never starts while artifacts may change on disk.
     private var installsInProgress = 0
+    /// How long an abandoned job may keep running before the worker is ended.
+    private let abandonGrace: Duration
+    /// Calls waiting for an abandoned job to drain before they send their own.
+    private var drainWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 
     /// `idleRetention` replaces the policy's lease. Tests use it to expire a worker quickly;
     /// the app leaves it nil and follows the "Keep model loaded" preference.
     init(modelDirectory: URL, executableURL: URL? = Bundle.main.executableURL,
          idleRetention: Duration? = nil,
          residencyPolicy: @escaping @Sendable () -> ModelResidencyPolicy = { ModelResidencyPolicy.stored(in: .standard) },
-         clock: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }) {
+         clock: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
+         abandonGrace: Duration = .seconds(4), provisionalOnly: Bool = false) {
+        self.provisionalOnly = provisionalOnly
         self.modelDirectory = modelDirectory
         self.executableURL = executableURL
+        self.abandonGrace = abandonGrace
         self.residencyPolicy = residencyPolicy
         self.clock = clock
         lease = ModelResidencyLease(policy: residencyPolicy(), leaseOverride: idleRetention, now: clock())
@@ -62,6 +81,7 @@ actor InferenceWorkerClient {
     }
 
     func isInstalled(_ model: ModelDescriptor) async -> Bool { await metadata.isInstalled(model) }
+    func removeOrphanedTextPrefixes() async { await metadata.removeOrphanedTextPrefixes() }
 
     func configuration(for model: ModelDescriptor) async throws -> ProcessingConfiguration {
         try await metadata.configuration(for: model)
@@ -98,24 +118,98 @@ actor InferenceWorkerClient {
     /// thrown or shown, and the real transform still loads on demand. It never queues behind
     /// or interrupts another job, never reloads a resident model, never runs during an install,
     /// and never opens the microphone or network. The worker also refuses to evict a resident
-    /// speech model for it. Cancelling an in-flight warm-up ends the worker, like any job.
+    /// speech model for it. Cancelling an in-flight warm-up abandons it like any job: it still finishes loading
+    /// in the worker, and only one that outlives `abandonGrace` ends the worker.
     func prewarmText() async -> TextPrewarmOutcome {
+        let generation = shutdownGeneration
         guard !Task.isCancelled else { return .cancelled }
         if let stopping { await stopping.value }
         guard installsInProgress == 0 else { return .installing }
         guard await metadata.isInstalled(ModelCatalog.primaryText) else { return .unavailable }
-        // Actor state may have changed across the suspensions above.
+        // Shutdown or an install may have overtaken the on-disk model check.
+        guard generation == shutdownGeneration, !Task.isCancelled else { return .cancelled }
         guard installsInProgress == 0 else { return .installing }
         if worker?.process.isRunning == true, lastWorkerMemory["textModelLoaded"] == 1 { return .alreadyResident }
-        guard pending.isEmpty else { return .busy }
-        await transition(to: .text)
+        guard pending.isEmpty, warmupSpeech == nil, !provisionalOnly else { return .busy }
+        phase = .text
+        // Creating a client allocates no process. Only a visible dictation can start its
+        // short-lived Core ML decoder while the main worker loads the cleanup model.
+        let speech = InferenceWorkerClient(modelDirectory: modelDirectory, executableURL: executableURL,
+                                          provisionalOnly: true)
+        warmupSpeech = speech
+        let outcome: TextPrewarmOutcome
         do {
             _ = try await call(InferenceWorkerRequest(operation: .prepareText),
                                timeoutSeconds: TextPrewarmPolicy.workerTimeoutSeconds)
-            return .loaded
+            outcome = .loaded
         } catch {
-            return Task.isCancelled || error is CancellationError ? .cancelled : .failed
+            outcome = Task.isCancelled || error is CancellationError ? .cancelled : .failed
         }
+        if warmupSpeech === speech { retireWarmupSpeech() }
+        return outcome
+    }
+
+    /// Returns nil when the warm-up finished between the HUD's observation and this call.
+    func transcribePreviewDuringWarmup(samples: [Float], model: ModelDescriptor) async throws -> LiveSpeechPreviewResult? {
+        guard let speech = warmupSpeech, warmupCleanup == nil, provisionalDecode == nil,
+              pending.values.contains(where: { $0.operation == .prepareText && !$0.abandoned }) else { return nil }
+        let task = Task { try await speech.transcribePreview(samples: samples, model: model) }
+        provisionalDecode = task
+        if warmupMonitor == nil {
+            warmupMonitor = Task { [weak self] in
+                while !Task.isCancelled {
+                    await self?.sampleWarmupFootprint(speech)
+                    do { try await Task.sleep(for: .milliseconds(100)) } catch { break }
+                }
+            }
+        }
+        defer { if warmupSpeech === speech { provisionalDecode = nil } }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: { task.cancel() }
+    }
+
+    private var workerPID: pid_t? { worker?.process.processIdentifier }
+
+    private static func footprint(of pid: pid_t) -> UInt64? {
+        var usage = rusage_info_v4()
+        let status = withUnsafeMutablePointer(to: &usage) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
+        }
+        return status == 0 ? usage.ri_phys_footprint : nil
+    }
+
+    private func sampleWarmupFootprint(_ speech: InferenceWorkerClient) async {
+        guard let auxiliaryPID = await speech.workerPID, warmupSpeech === speech,
+              let primaryPID = workerPID else { return }
+        guard let primary = Self.footprint(of: primaryPID), let auxiliary = Self.footprint(of: auxiliaryPID) else {
+            retireWarmupSpeech()
+            return
+        }
+        let total = LocalInference.processFootprint() + primary + auxiliary
+        peakWarmupFootprint = max(peakWarmupFootprint, total)
+        if total >= InferenceWorkerMemoryShare.total { retireWarmupSpeech() }
+    }
+
+    /// Close admission synchronously. Finish can use the main worker while the
+    /// speech process exits. Its share remains reserved until the child is reaped.
+    @discardableResult
+    private func retireWarmupSpeech() -> Task<Void, Never>? {
+        if let warmupCleanup { return warmupCleanup }
+        guard let speech = warmupSpeech else { return nil }
+        warmupMonitor?.cancel()
+        warmupMonitor = nil
+        let decode = provisionalDecode
+        decode?.cancel()
+        let cleanup = Task {
+            await speech.shutdown()
+            _ = await decode?.result
+            self.provisionalDecode = nil
+            self.warmupSpeech = nil
+            self.warmupCleanup = nil
+        }
+        warmupCleanup = cleanup
+        return cleanup
     }
 
     func transcribePreview(samples: [Float], model: ModelDescriptor) async throws -> LiveSpeechPreviewResult {
@@ -123,8 +217,8 @@ actor InferenceWorkerClient {
         let pcm = try LiveSpeechPreviewPCM.encode(samples)
         _ = try await configuration(for: model)
         await transition(to: .speech)
-        let request = InferenceWorkerRequest(operation: .speechPreview, modelID: model.id, previewPCM: pcm)
-        let reply = try await call(request, timeoutSeconds: 30)
+        let request = InferenceWorkerRequest(operation: .speechPreview, modelID: model.id)
+        let reply = try await call(request, timeoutSeconds: 30, previewPCM: pcm)
         guard let result = reply.speechPreview else {
             throw KeystormError.message("The speech worker returned no ephemeral preview.")
         }
@@ -232,24 +326,35 @@ actor InferenceWorkerClient {
         else if let stopping { await stopping.value }
     }
 
+    /// Unloads only the text model, inside the worker. The worker and its speech model (tens of MB) stay warm,
+    /// so the next dictation starts without a process launch or a speech load.
     func releaseText() async {
-        if phase == .text || lastWorkerMemory["textModelLoaded"] == 1 { await stopWorker(reason: CancellationError()) }
-        else if let stopping { await stopping.value }
+        guard let generation = worker?.generation, phase == .text || lastWorkerMemory["textModelLoaded"] == 1,
+              // Never at the cost of a job in flight: its caller would be cancelled.
+              pending.values.allSatisfy(\.abandoned) else { return }
+        // The request deadline and transport handlers own teardown for this generation.
+        _ = try? await call(InferenceWorkerRequest(operation: .releaseText), timeoutSeconds: 30,
+                            existingGeneration: generation)
     }
 
-    func shutdown() async { await stopWorker(reason: CancellationError()) }
+    func shutdown() async {
+        shutdownGeneration = UUID()
+        let cleanup = retireWarmupSpeech()
+        await stopWorker(reason: CancellationError())
+        await cleanup?.value
+    }
 
     func memorySnapshot() async -> [String: UInt64] {
         if let stopping { await stopping.value }
         let parent = LocalInference.processFootprint()
-        if worker != nil, pending.isEmpty,
-           let reply = try? await call(InferenceWorkerRequest(operation: .memory), timeoutSeconds: 10) {
-            lastWorkerMemory = reply.memory
+        if worker != nil, pending.isEmpty {
+            _ = try? await call(InferenceWorkerRequest(operation: .memory), timeoutSeconds: 10)
         }
         let child = worker == nil ? 0 : (lastWorkerMemory["processFootprint"] ?? 0)
         var measurements: [String: UInt64] = [
             "processFootprint": parent + child,
             "parentFootprint": parent,
+            "peakConcurrentWarmupFootprint": peakWarmupFootprint,
             "workerFootprint": child,
             "workerPID": worker.map { UInt64($0.process.processIdentifier) } ?? 0,
             "mlxActive": lastWorkerMemory["mlxActive"] ?? 0,
@@ -266,6 +371,13 @@ actor InferenceWorkerClient {
             ["workerPeakFootprint", "workerRequestPeakFootprint", "workerMemoryCeiling", "workerFootprintSamples"].contains($0.key)
         }) { _, new in new }
         for (key, value) in lastFailureMemory { measurements["lastFailure." + key] = value }
+        if let warmupSpeech {
+            let live = await warmupSpeech.memorySnapshot()
+            let footprint = live["workerFootprint"] ?? 0
+            measurements["provisionalWorkerFootprint"] = footprint
+            measurements["provisionalWorkerPID"] = live["workerPID"] ?? 0
+            measurements["processFootprint"] = parent + child + footprint
+        }
         return measurements
     }
 
@@ -278,14 +390,18 @@ actor InferenceWorkerClient {
     /// Exercises worker-side validation independently of the public samples encoder.
     func sendPreviewPCMForTesting(_ pcm: Data, model: ModelDescriptor) async throws -> LiveSpeechPreviewResult {
         await transition(to: .speech)
-        let request = InferenceWorkerRequest(operation: .speechPreview, modelID: model.id, previewPCM: pcm)
-        let reply = try await call(request, timeoutSeconds: 30)
+        let request = InferenceWorkerRequest(operation: .speechPreview, modelID: model.id)
+        let reply = try await call(request, timeoutSeconds: 30, previewPCM: pcm)
         guard let result = reply.speechPreview else { throw KeystormError.message("No test preview was returned.") }
         return result
     }
 
     func waitInWorkerForTesting() async throws {
         _ = try await call(InferenceWorkerRequest(operation: .debugWait), timeoutSeconds: 60)
+    }
+
+    func shortWaitInWorkerForTesting() async throws {
+        _ = try await call(InferenceWorkerRequest(operation: .debugShortWait), timeoutSeconds: 30)
     }
 
     /// Holds the install guard without touching any model files.
@@ -303,22 +419,48 @@ actor InferenceWorkerClient {
     private func transition(to next: Phase) async {
         if let stopping { await stopping.value }
         // Phase is the last requested priority, not permission for concurrent work.
-        // The single pending-job guard below still owns all model computation.
-        if pending.isEmpty { phase = next }
+        // The single pending-job guard below still owns all model computation. A job whose caller gave up only
+        // drains, so the next caller's priority already applies.
+        if pending.values.allSatisfy(\.abandoned) { phase = next }
     }
 
-    private func call(_ original: InferenceWorkerRequest, timeoutSeconds: UInt64) async throws -> InferenceWorkerReply {
+    private func call(_ original: InferenceWorkerRequest, timeoutSeconds: UInt64,
+                      existingGeneration: UUID? = nil, previewPCM: Data? = nil) async throws -> InferenceWorkerReply {
         try Task.checkCancellation()
         if let stopping { await stopping.value }
+        // A job whose caller gave up is still running in the worker. Wait for it (at most its grace) rather than
+        // refuse: the models it keeps warm are the reason it was not ended.
+        while !pending.isEmpty, pending.values.allSatisfy(\.abandoned) {
+            // A caller cancelled while it waits leaves at once (Escape must not sit out the grace).
+            let waiter = UUID()
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    if Task.isCancelled { continuation.resume() } else { drainWaiters[waiter] = continuation }
+                }
+            } onCancel: {
+                Task { [weak self] in await self?.resumeDrainWaiter(waiter) }
+            }
+            try Task.checkCancellation()
+            if let stopping { await stopping.value }
+        }
+        try Task.checkCancellation()
         guard pending.isEmpty else { throw KeystormError.message("Wait for the current local worker job to finish.") }
+        let box: InferenceWorkerProcess
+        if let existingGeneration {
+            guard let worker, worker.generation == existingGeneration,
+                  phase == .text || lastWorkerMemory["textModelLoaded"] == 1 else { throw CancellationError() }
+            box = worker
+        } else {
+            box = try ensureWorker()
+        }
         idleRelease?.cancel()
         idleRelease = nil
-        let countsAsUse = ![.memory, .ping].contains(original.operation)
+        let countsAsUse = ![.memory, .ping, .releaseText].contains(original.operation)
         if countsAsUse { lease.touch(at: clock()) }
-        let box = try ensureWorker()
         var request = original
         request.parentFootprint = LocalInference.processFootprint()
-        let frame = try InferenceWorkerCodec.frame(request)
+        request.memoryShare = provisionalOnly ? .provisionalSpeech : (warmupSpeech == nil ? .whole : .warmingText)
+        let frame = try InferenceWorkerCodec.frameRequest(request, previewPCM: previewPCM)
         let requestID = request.id
         let generation = box.generation
         return try await withTaskCancellationHandler {
@@ -328,7 +470,7 @@ actor InferenceWorkerClient {
                     do { try await Task.sleep(for: .seconds(timeoutSeconds)) } catch { return }
                     await self?.requestTimedOut(requestID, generation: generation)
                 }
-                pending[requestID] = Pending(generation: generation, continuation: continuation,
+                pending[requestID] = Pending(generation: generation, continuation: continuation, operation: request.operation,
                                              countsAsUse: countsAsUse, timeout: timeout)
                 Task.detached(priority: .userInitiated) { [weak self] in
                     do { try box.input.fileHandleForWriting.write(contentsOf: frame) }
@@ -389,19 +531,25 @@ actor InferenceWorkerClient {
         waiting.timeout?.cancel()
         lastWorkerMemory = reply.memory
         if !reply.succeeded { lastFailureMemory = reply.memory }
-        scheduleIdleRelease(countsAsUse: waiting.countsAsUse)
-        let sampledRequestExceeded = (reply.memory["workerRequestPeakFootprint"] ?? 0) >=
-            (reply.memory["workerMemoryCeiling"] ?? UInt64.max)
+        if waiting.operation == .releaseText, reply.succeeded { phase = .speech }
+        if waiting.operation != .releaseText || reply.succeeded {
+            scheduleIdleRelease(countsAsUse: waiting.countsAsUse)
+        }
+        defer { resumeDrainWaiters() }
+        let largestChildFootprint = max(reply.memory["workerRequestPeakFootprint"] ?? 0, reply.memory["processFootprint"] ?? 0)
+        let sampledRequestExceeded = largestChildFootprint >= (reply.memory["workerMemoryCeiling"] ?? UInt64.max)
         if sampledRequestExceeded || LocalInference.processFootprint() + (reply.memory["processFootprint"] ?? 0) >= 6 * 1_024 * 1_024 * 1_024 {
             lastFailureMemory = reply.memory
             let parentMiB = LocalInference.processFootprint() / 1_048_576
             let childMiB = (reply.memory["processFootprint"] ?? 0) / 1_048_576
             let ceilingMiB = (reply.memory["workerMemoryCeiling"] ?? 0) / 1_048_576
             let error = KeystormError.message("The combined app and inference worker exceeded the provisional Mac memory budget (parent \(parentMiB) MiB, worker \(childMiB) MiB, worker ceiling \(ceilingMiB) MiB). Saved sources are preserved.")
-            waiting.continuation.resume(throwing: error)
+            if !waiting.abandoned { waiting.continuation.resume(throwing: error) }
             await stopWorker(reason: error)
             return
         }
+        // Its caller already got a cancellation; the reply only proves the worker is free and healthy.
+        if waiting.abandoned { return }
         if reply.succeeded { waiting.continuation.resume(returning: reply) }
         else {
             if let failure = reply.transformFailure,
@@ -415,9 +563,38 @@ actor InferenceWorkerClient {
         }
     }
 
+    /// The caller is released at once; the worker and its resident models are not ended for a job that is about
+    /// to finish. See `Pending.abandoned`.
     private func requestCancelled(_ id: UUID, generation: UUID) async {
+        guard var entry = pending[id], entry.generation == generation, !entry.abandoned else { return }
+        entry.abandoned = true
+        // A release keeps its own deadline. Let a Core ML compile finish under its original deadline too,
+        // so the next transcription can use it even if the initiating caller stopped waiting.
+        if entry.operation != .releaseText, entry.operation != .prepareSpeech {
+            entry.timeout?.cancel()
+            let grace = abandonGrace
+            entry.timeout = Task { [weak self] in
+                do { try await Task.sleep(for: grace) } catch { return }
+                await self?.abandonedJobOutlivedGrace(id, generation: generation)
+            }
+        }
+        pending[id] = entry
+        entry.continuation.resume(throwing: CancellationError())
+    }
+
+    private func abandonedJobOutlivedGrace(_ id: UUID, generation: UUID) async {
         guard pending[id]?.generation == generation else { return }
         await stopWorker(reason: CancellationError())
+    }
+
+    private func resumeDrainWaiters() {
+        let waiters = drainWaiters.values
+        drainWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func resumeDrainWaiter(_ id: UUID) {
+        drainWaiters.removeValue(forKey: id)?.resume()
     }
 
     private func requestTimedOut(_ id: UUID, generation: UUID) async {
@@ -459,18 +636,34 @@ actor InferenceWorkerClient {
         return lease.nextCheck(at: clock())
     }
 
-    private func releaseIdleWorker(generation: UUID) async {
-        guard worker?.generation == generation, pending.isEmpty else { return }
-        await stopWorker(reason: CancellationError())
+    /// The lease (and memory pressure) governs the text model, which holds nearly all of the worker's memory.
+    /// The speech model is tens of MB, so a worker holding only speech stays up for the next dictation. A worker
+    /// with nothing loaded, or any worker under "Until idle", leaves entirely.
+    private func releaseIdleWorker(generation: UUID) {
+        guard !Task.isCancelled, worker?.generation == generation, pending.isEmpty else { return }
+        idleRelease = nil
+        // Sending an unload cancels the idle timer like any request. Use a separate task for that send.
+        Task { [weak self] in await self?.releaseIfLeaseExpired(generation: generation) }
     }
 
-    /// Unloads the worker only when its lease has run out (or memory pressure asked for it).
+    /// Unloads the text model only when its lease has run out (or memory pressure asked for it).
     /// Safe to call at any time: a busy or still-leased worker is left alone.
     func releaseIfLeaseExpired() async {
-        guard worker != nil, pending.isEmpty else { return }
+        guard let generation = worker?.generation else { return }
+        await releaseIfLeaseExpired(generation: generation)
+    }
+
+    private func releaseIfLeaseExpired(generation: UUID) async {
+        guard worker?.generation == generation, pending.isEmpty else { return }
         lease.policy = residencyPolicy()
         guard unloadWhenIdle || lease.isExpired(at: clock()) else { return }
-        await stopWorker(reason: CancellationError())
+        let lastActivity = lease.lastActivity
+        unloadWhenIdle = false
+        if lastWorkerMemory["textModelLoaded"] == 1 || phase == .text { await releaseText() }
+        guard worker?.generation == generation, pending.isEmpty, lease.lastActivity == lastActivity else { return }
+        if lastWorkerMemory["speechModelLoaded"] != 1 || residencyPolicy() == .untilIdle {
+            await stopWorker(reason: CancellationError())
+        }
     }
 
     /// The lease is the only reason a healthy worker leaves; this is the other one. The system
@@ -489,10 +682,15 @@ actor InferenceWorkerClient {
 
     private func handleMemoryPressure(_ pressure: ModelMemoryPressure) async {
         guard worker != nil else { return }
-        switch lease.action(for: pressure, hasPendingJob: !pending.isEmpty, at: clock()) {
+        if pressure == .critical { retireWarmupSpeech() }
+        // A job nobody waits for anymore never holds off an unload the system asked for.
+        switch lease.action(for: pressure, hasPendingJob: pending.values.contains { !$0.abandoned }, at: clock()) {
         case .keep: break
         case .unloadAfterJob: unloadWhenIdle = true
-        case .unloadNow: await stopWorker(reason: CancellationError())
+        // The text model is almost all of it. Critical pressure with nothing left to free ends the worker too.
+        case .unloadNow:
+            if lastWorkerMemory["textModelLoaded"] == 1 { await releaseText() }
+            else if pressure == .critical { await stopWorker(reason: CancellationError()) }
         }
     }
 
@@ -507,7 +705,7 @@ actor InferenceWorkerClient {
         idleRelease = nil
         unloadWhenIdle = false
         if let stopping { await stopping.value; return }
-        guard let box = worker else { phase = .none; return }
+        guard let box = worker else { phase = .none; resumeDrainWaiters(); return }
         worker = nil
         phase = .none
         lastWorkerMemory = [:]
@@ -515,9 +713,11 @@ actor InferenceWorkerClient {
         readerTask = nil
         for entry in pending.values {
             entry.timeout?.cancel()
-            entry.continuation.resume(throwing: reason)
+            // An abandoned job's caller was already released with a cancellation.
+            if !entry.abandoned { entry.continuation.resume(throwing: reason) }
         }
         pending.removeAll()
+        resumeDrainWaiters()
         let stop = Task.detached {
             try? box.input.fileHandleForWriting.close()
             if box.process.isRunning { box.process.terminate() }

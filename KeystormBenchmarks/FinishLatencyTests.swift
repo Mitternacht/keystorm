@@ -137,7 +137,7 @@ struct FinishLatencyTests {
             ownBundleIdentifier: "test.Keystorm.latency", ownProcessIdentifier: 999)
         do {
             // Start captures the destination before any audio, as the coordinator does.
-            guard case .ready(let target) = delivery.captureTarget() else {
+            guard case .ready(let target) = await delivery.captureTarget() else {
                 throw KeystormError.message("The in-memory destination was not captured.")
             }
             let recording = try await recordFixture(audio, into: model)
@@ -512,6 +512,8 @@ nonisolated enum FinishLatencyHarness {
     /// Short case: at most 30 words and 15 seconds.
     static let fixtureText = "Please keep the invoice local, not in the cloud. Send the short summary to Anna by Friday and keep forty two files in the project folder."
 
+    static let longFixtureText = "The morning rain has stopped and the sun is coming through the kitchen window. I am going to walk down to the bakery and pick up some fresh bread. After lunch we can take the train to the coast and spend the afternoon by the water. Please bring a jacket because the air gets cool when the sun goes down."
+
     static var buildConfiguration: String {
         #if DEBUG
         return "Debug; optimization disabled"
@@ -583,9 +585,11 @@ nonisolated enum FinishLatencyHarness {
     }
 
     /// Synthesizes the fixture on this Mac: say, then afconvert to mono PCM16 at 16 kHz. Nothing is downloaded.
-    static func synthesizeFixture(in directory: URL) async throws -> (url: URL, metadata: FinishLatencyFixture) {
-        let speech = directory.appendingPathComponent("fixture.aiff")
-        let wav = directory.appendingPathComponent("fixture.wav")
+    static func synthesizeFixture(in directory: URL, sustained: Bool = false) async throws -> (url: URL, metadata: FinishLatencyFixture) {
+        let fixtureText = sustained ? longFixtureText : Self.fixtureText
+        let stem = sustained ? "sustained" : "fixture"
+        let speech = directory.appendingPathComponent(stem + ".aiff")
+        let wav = directory.appendingPathComponent(stem + ".wav")
         var voice = preferredVoice
         var status = try await runTool(sayPath, ["-v", voice, "-o", speech.path, fixtureText])
         if status != 0 {
@@ -600,8 +604,8 @@ nonisolated enum FinishLatencyHarness {
             file.fileFormat.commonFormat == .pcmFormatInt16, "The fixture must be mono PCM16 at 16 kHz.")
         let duration = Double(file.length) / 16_000
         let words = fixtureText.split(whereSeparator: \.isWhitespace).count
-        try #require(file.length > 0 && duration <= 15 && words <= 30,
-            "The fixture must stay within the short case: at most 30 words and 15 seconds.")
+        try #require(file.length > 0 && (sustained ? duration > 15 : duration <= 15 && words <= 30),
+            "The fixture must exercise the intended short or sustained recording path.")
         let metadata = FinishLatencyFixture(text: fixtureText, wordCount: words, voice: voice,
             format: "WAVE, mono PCM16, 16 kHz (say + afconvert)", frames: file.length, sampleRate: 16_000,
             durationSeconds: duration, sha256: try CaptureDurability.sha256(wav))
@@ -694,9 +698,11 @@ extension FinishLatencyTests {
         for mode in [DictationQuickMode.verbatim, .clean] {
             let source = try BenchmarkCaptureSource(audio: fixture.url)
             func workspace(_ label: String) -> WorkspaceModel {
-                WorkspaceModel(root: directory.appendingPathComponent(mode.rawValue + "-" + label),
+                let model = WorkspaceModel(root: directory.appendingPathComponent(mode.rawValue + "-" + label),
                     modelDirectory: models,
                     capture: AudioCapture(sourceFactory: { source }, allowsDebugFixture: false))
+                model.isLivePreviewVisible = { true }
+                return model
             }
             var model = workspace("cold")
             do {
@@ -706,6 +712,15 @@ extension FinishLatencyTests {
                     model: model, source: source, expectedFrames: fixture.metadata.frames))
                 if mode == .clean {
                     report.runtimeSummaries["clean-cold"] = model.performanceSummaries
+                    await model.stopForTermination()
+                    model = workspace("starting-during-prewarm")
+                    await model.initialize()
+                    try #require(model.prepareNextDictation(mode: .clean))
+                    try #require(model.canDecodePreview(isDictation: true), "The shortcut must admit live speech during an active cleanup warm-up.")
+                    let startup = await coordinatorPass(index: 0, mode: .clean, scenario: .cold,
+                        model: model, source: source, expectedFrames: fixture.metadata.frames)
+                    report.startDuringColdPrewarm = startup
+                    #expect(startup.failure == nil, "Early shortcut during idle warm-up: \(startup.failure ?? "success")")
                     await model.stopForTermination()
                     model = workspace("prewarmed")
                     await model.initialize()
@@ -720,6 +735,13 @@ extension FinishLatencyTests {
                     report.passes.append(await coordinatorPass(index: index + 2, mode: mode, scenario: .warm,
                         model: model, source: source, expectedFrames: fixture.metadata.frames))
                 }
+                if mode == .clean {
+                    let long = try await FinishLatencyHarness.synthesizeFixture(in: directory, sustained: true)
+                    report.longFixture = long.metadata
+                    report.longClean = await coordinatorPass(index: warmCount + 2, mode: mode, scenario: .warm,
+                        model: model, source: source, expectedFrames: long.metadata.frames,
+                        sustainedAudio: try BenchmarkCaptureSource(audio: long.url))
+                }
             } catch {
                 await model.stopForTermination()
                 throw error
@@ -727,6 +749,14 @@ extension FinishLatencyTests {
             report.runtimeSummaries[mode.rawValue + "-series"] = model.performanceSummaries
             await model.stopForTermination()
         }
+        // Align the synthetic fixture once, after all timed passes and worker shutdowns.
+        let file = try AVAudioFile(forReading: fixture.url, commonFormat: .pcmFormatFloat32, interleaved: false)
+        let pcm = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)))
+        try file.read(into: pcm)
+        let channel = try #require(pcm.floatChannelData?[0])
+        let alignment = try await installation.transcribePreview(samples: Array(UnsafeBufferPointer(start: channel,
+            count: Int(pcm.frameLength))), model: ModelCatalog.primarySpeech)
+        report.fixtureWordTimings = alignment.words
         report.hostWorkspaceInitialized = AppLifecycle.bootstrap?.isReady == true
         report.complete()
         let encoder = JSONEncoder()
@@ -742,14 +772,14 @@ extension FinishLatencyTests {
         }
         try #require(!report.hostWorkspaceInitialized,
             "The global app workspace initialized during the benchmark; retained evidence is invalid for comparison.")
-        let failures = report.passes.compactMap(\.failure)
+        let failures = (report.passes + [report.startDuringColdPrewarm, report.longClean].compactMap { $0 }).compactMap(\.failure)
         #expect(failures.isEmpty, "\(failures.joined(separator: "; "))")
         #expect(report.passes.count == warmCount * 2 + 3)
     }
 
     private func coordinatorPass(index: Int, mode: DictationQuickMode, scenario: FinishLatencyScenario,
                                  model: WorkspaceModel, source: BenchmarkCaptureSource,
-                                 expectedFrames: Int64) async -> CoordinatorLatencyPass {
+                                 expectedFrames: Int64, sustainedAudio: BenchmarkCaptureSource? = nil) async -> CoordinatorLatencyPass {
         var pass = CoordinatorLatencyPass(index: index, mode: mode.rawValue, scenario: scenario)
         let adapter = FinishLatencyAdapter()
         let preferences = DictationPreferences()
@@ -761,7 +791,14 @@ extension FinishLatencyTests {
         coordinator.pasteboard = pasteboard
         coordinator.announceStatus = { _ in }
         defer { coordinator.cancelForShutdown(); pasteboard.releaseGlobally() }
-        let previousMetrics = Set(model.performanceMeasurements.map(\.id))
+        var lastMetricID = model.performanceMeasurements.last?.id
+        func collectMetrics() {
+            let recent = model.performanceMeasurements
+            guard lastMetricID != recent.last?.id else { return }
+            let start = recent.lastIndex { $0.id == lastMetricID }.map { $0 + 1 } ?? recent.startIndex
+            pass.runtimeMeasurements.append(contentsOf: recent[start...])
+            lastMetricID = recent.last?.id
+        }
         do {
             let start = ContinuousClock.now
             coordinator.toggle()
@@ -771,8 +808,18 @@ extension FinishLatencyTests {
                 throw KeystormError.message("Capture did not start: " + coordinator.message)
             }
             let feedStarted = ContinuousClock.now
-            try await source.feed()
-            pass.fixtureFeedMilliseconds = FinishLatencyHarness.milliseconds(since: feedStarted)
+            var lastVisibleText = ""
+            try await source.feed(from: sustainedAudio) {
+                collectMetrics()
+                guard let text = model.recordingHUDSnapshot?.transcript, !text.isEmpty, text != lastVisibleText else { return }
+                lastVisibleText = text
+                pass.visibleFixtureText.append(text)
+                pass.liveTextUpdateMilliseconds.append(FinishLatencyHarness.milliseconds(since: feedStarted))
+            }
+            let feedDuration = FinishLatencyHarness.milliseconds(since: feedStarted)
+            pass.fixtureFeedMilliseconds = feedDuration
+            let endpoints = [0.0] + pass.liveTextUpdateMilliseconds + [feedDuration]
+            pass.longestLiveTextGapMilliseconds = zip(endpoints, endpoints.dropFirst()).map { $1 - $0 }.max()
             let finish = ContinuousClock.now
             coordinator.finish()
             await coordinator.waitUntilSettled()
@@ -793,7 +840,24 @@ extension FinishLatencyTests {
             guard pass.savedFrames == expectedFrames else {
                 throw KeystormError.message("The complete source audio was not preserved.")
             }
-            let metrics = model.performanceMeasurements.filter { !previousMetrics.contains($0.id) }
+            collectMetrics()
+            let metrics = pass.runtimeMeasurements
+            guard sustainedAudio != nil || metrics.filter({ $0.kind == "speech.window" }).count == 1 else {
+                throw KeystormError.message("The short dictation did not use one saved-audio decode at Finish.")
+            }
+            guard metrics.contains(where: { $0.kind == "speech.firstLiveText" }),
+                  metrics.filter({ $0.kind == "speech.previewPublished" }).count >= 2 else {
+                throw KeystormError.message("The visible bubble did not receive live text and repeated previews before Finish.")
+            }
+            // Observe actual published text changes across the start, middle and end of speech.
+            guard pass.liveTextUpdateMilliseconds.count >= 7,
+                  let gap = pass.longestLiveTextGapMilliseconds, gap < 2_500 else {
+                throw KeystormError.message("The visible transcript published too few updates or stalled for 2.5 seconds during speech.")
+            }
+            if let warming = metrics.first(where: { $0.kind == "text.prewarm" }), warming.milliseconds > 2_500,
+               !metrics.contains(where: { $0.kind == "speech.previewPublishedDuringWarmup" }) {
+                throw KeystormError.message("A long cold cleanup load acquired the worker without publishing any concurrent live text.")
+            }
             pass.captureDrainMilliseconds = metrics.last(where: { $0.kind == "capture.drain" })?.milliseconds
             guard pass.captureDrainMilliseconds != nil else {
                 throw KeystormError.message("Capture drain was not observed inside Finish.")
@@ -806,7 +870,7 @@ extension FinishLatencyTests {
             await coordinator.waitUntilSettled()
             await model.pauseRecording()
         }
-        pass.runtimeMeasurements = model.performanceMeasurements.filter { !previousMetrics.contains($0.id) }
+        collectMetrics()
         pass.previewAudioMilliseconds = pass.runtimeMeasurements.filter { $0.kind == "speech.previewAudio" }
             .reduce(0) { $0 + $1.milliseconds }
         pass.resourcesAfterPass = await model.runtimeResourceSnapshot()
@@ -852,10 +916,10 @@ private final class BenchmarkCaptureSource: CaptureSource {
     }
     func stop() { deliver = nil }
 
-    func feed() async throws {
+    func feed(from alternate: BenchmarkCaptureSource?, observe: () -> Void) async throws {
         let started = ContinuousClock.now
         var cursor: Int64 = 0
-        for chunk in chunks {
+        for chunk in alternate?.chunks ?? chunks {
             let due = started.advanced(by: .seconds(Double(cursor + chunk.frames) / format.sampleRate))
             try await Task.sleep(for: max(.zero, ContinuousClock.now.duration(to: due)))
             try Task.checkCancellation()
@@ -863,6 +927,7 @@ private final class BenchmarkCaptureSource: CaptureSource {
             let offset = AVAudioTime.hostTime(forSeconds: Double(cursor) / format.sampleRate)
             deliver(chunk.buffer, CaptureTimestamp(sampleTime: cursor, hostTime: hostOrigin + offset))
             cursor += chunk.frames
+            observe()
         }
     }
 }
@@ -881,6 +946,9 @@ nonisolated private struct CoordinatorLatencyPass: Encodable {
     var failure: String?
     var resourcesAfterPass: [String: UInt64] = [:]
     var runtimeMeasurements: [RuntimeMeasurement] = []
+    var visibleFixtureText: [String] = []
+    var liveTextUpdateMilliseconds: [Double] = []
+    var longestLiveTextGapMilliseconds: Double?
     var previewAudioMilliseconds: Double = 0
 }
 
@@ -896,6 +964,10 @@ nonisolated private struct CoordinatorLatencySummary: Encodable {
 nonisolated private struct CoordinatorLatencyReport: Encodable {
     let schemaVersion = 1
     let benchmarkKind = "coordinator-synthetic-v1"
+    var fixtureWordTimings: [TimedSpeechWord] = []
+    var startDuringColdPrewarm: CoordinatorLatencyPass?
+    var longFixture: FinishLatencyFixture?
+    var longClean: CoordinatorLatencyPass?
     var hostWorkspaceInitialized = false
     var artifactIdentity: BenchmarkArtifactIdentity?
     var buildInstrumentation: BenchmarkBuildInstrumentation?

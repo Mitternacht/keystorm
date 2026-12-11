@@ -23,18 +23,16 @@ struct GuidedGenerationHistoryTests {
         #expect(result.forwarded == result.expectedHistory)
     }
 
-    @Test("Pinned upstream fast-forward omits sampled tokens; production policy bypasses that path")
+    @Test("Upstream fast-forward keeps the sampled token (fixed in mlx-swift-lm 3.33.0); production still bypasses it")
     func fastForwardPreservesSampledToken() throws {
         let result = try generate(fastForward: true)
         try #require(!result.fastForwardTokens.isEmpty,
             "This regression must exercise the pinned FindJumpForwardString bridge path.")
-        // Strict: an upstream fix becomes an unexpected pass, prompting removal of
-        // the production workaround only after the history and quality checks pass.
-        // Fixture completion and actual FF activity are required outside this block.
-        withKnownIssue("Pinned GuidedGenerationLoop skips sampled tokens before FF; productionPolicyPreservesModelHistory verifies the mitigation.") {
-            #expect(result.forwarded == result.expectedHistory,
-                "Forced grammar tokens must follow, rather than replace, the preceding sampled token.")
-        }
+        // Until 3.33.0 this was a known issue: GuidedGenerationLoop skipped the sampled token before forced
+        // tokens. It now holds. The production policy still bypasses fast-forward; enabling it is a separate
+        // change that needs the history and quality checks (productionPolicyPreservesModelHistory) first.
+        #expect(result.forwarded == result.expectedHistory,
+            "Forced grammar tokens must follow, rather than replace, the preceding sampled token.")
     }
 
     private func generate(fastForward: Bool) throws -> HistoryResult {

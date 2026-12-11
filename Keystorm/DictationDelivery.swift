@@ -16,8 +16,7 @@ struct DictationDestinationDescriptor: Codable, Equatable, Sendable {
 
 enum DictationDeliveryOutcome: String, Codable, Sendable {
     case confirmed, failed, uncertain, targetChanged
-    /// Paste fallback only: one Command-V was sent and something read the staged text.
-    /// This is clipboard read evidence, never a verified field change.
+    /// Paste fallback only: the staged text materialized and the destination caret reached its expected position.
     case pasted
 }
 
@@ -25,7 +24,7 @@ enum DictationDeliveryOutcome: String, Codable, Sendable {
 enum DictationDeliveryStrategy: String, Equatable, Sendable {
     /// Qualified TextEdit adapter: fingerprinted field text and exact post-insertion confirmation.
     case qualifiedTextEdit
-    /// Other apps: no field text is read; one directed Command-V with clipboard read evidence.
+    /// Other apps: one directed Command-V, corroborated using clipboard materialization and the numeric caret.
     case pasteFallback
 }
 
@@ -34,6 +33,9 @@ struct DictationDeliveryReceipt: Codable, Equatable, Sendable {
     var outcome: DictationDeliveryOutcome
     var message: String
     var destination: DictationDestinationDescriptor
+    /// True when nothing was pasted because the user's clipboard could not be set aside and restored (too large,
+    /// unreadable, or access denied). Nothing may then overwrite it on the user's behalf. Nil in older receipts.
+    var clipboardMustBeKept: Bool?
 }
 
 enum DictationCaptureFailure: Equatable, Sendable {
@@ -110,6 +112,8 @@ final class DictationCapturedTarget {
     /// Paste fallback only: the accepted role and the numeric selected range seen at Start, never field text.
     fileprivate let pasteRole: String?
     fileprivate let pasteSelection: NSRange?
+    /// Qualified adapter only: the character just before the caret at Start, for spacing (see `DictationSpacing`).
+    fileprivate let precedingCharacter: Character?
     fileprivate var attemptedReceipt: DictationDeliveryReceipt?
     fileprivate var confirmedCorrectionAnchor: ExternalCorrectionAnchor?
     fileprivate var confirmedCorrectionDeliveryID: UUID?
@@ -129,6 +133,7 @@ final class DictationCapturedTarget {
         qualifiedRole = role
         pasteRole = nil
         pasteSelection = nil
+        precedingCharacter = DictationSpacing.character(before: snapshot.selection, in: snapshot.text)
     }
 
     /// The fallback never reads field text, so there is no fingerprint and no nearby-text context.
@@ -146,6 +151,7 @@ final class DictationCapturedTarget {
         qualifiedRole = nil
         pasteRole = role
         pasteSelection = selection
+        precedingCharacter = nil
         manualAccessibilityGrant?.acquire()
         self.manualAccessibilityGrant = manualAccessibilityGrant
     }
@@ -197,7 +203,7 @@ private final class DictationManualAccessibilityGrant {
     func restore() {
         guard !isRestored else { return }
         isRestored = true
-        _ = adapter.setManualAccessibility(false, in: application)
+        adapter.restoreManualAccessibility(in: application)
     }
 }
 
@@ -205,16 +211,16 @@ private struct WeakManualAccessibilityGrant {
     weak var grant: DictationManualAccessibilityGrant?
 }
 
-struct DictationDeliveryApplication: Equatable {
+struct DictationDeliveryApplication: Equatable, Sendable {
     var processIdentifier: Int32
     var bundleIdentifier: String
     var name: String
 }
 
 /// Adapter-only types intentionally stay on the main actor; AX objects cannot cross tasks.
-@MainActor protocol DictationDeliveryField: AnyObject {}
+@MainActor protocol DictationDeliveryField: AnyObject, Sendable {}
 
-struct DictationFieldMetadata {
+struct DictationFieldMetadata: Sendable {
     var processIdentifier: Int32
     var role: String
     var subrole: String?
@@ -231,8 +237,9 @@ struct DictationFieldMetadata {
     /// Catches a password field whose role was mislabelled, such as a "show password" toggle that turned
     /// a web password input into a plain text field. Labels only, never the value.
     var hasSecureLabel: Bool = false
-    /// Secure keyboard entry was on when the metadata was read (`IsSecureEventInputEnabled`). macOS turns it on
-    /// while a password field has focus, including browser password inputs, whatever their Accessibility role says.
+    /// Secure keyboard entry was on for this field's app when the metadata was read. macOS turns it on while a
+    /// password field has focus, including browser password inputs, whatever their Accessibility role says.
+    /// Entry left on by another app (a known macOS leak) does not count; see `secureEventInputOwnedBy`.
     var secureEventInput: Bool = false
     /// Capability query only: AXSelectedTextRange can be set, so a caret can be placed. Read for web and
     /// rich-text editors that report no text-entry role (Mail's compose body, contenteditable regions).
@@ -244,6 +251,22 @@ struct DictationFieldMetadata {
     var hasWebAreaAncestor: Bool = false
 
     static let pasteFallbackRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox"]
+    /// Whether secure keyboard entry is on for the app with this process identifier. macOS names the app that
+    /// holds it in the login session (`kCGSSessionSecureInputPID`, the GUI app responsible for the caller). An app
+    /// that never turned it off (a password manager, loginwindow) must not block dictation in every other app.
+    /// If entry is on but the holder is not named, it fails closed and counts for every app.
+    static func secureEventInputOwnedBy(_ processIdentifier: pid_t, isEnabled: Bool, holder: pid_t?) -> Bool {
+        guard isEnabled else { return false }
+        // Unnamed, or a value that cannot be a real app: fail closed.
+        guard let holder, holder > 0 else { return true }
+        return holder == processIdentifier
+    }
+
+    static func secureEventInputHolder() -> pid_t? {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+              let holder = session["kCGSSessionSecureInputPID"] as? NSNumber else { return nil }
+        return holder.int32Value
+    }
     /// Roles a web or rich-text editor may report instead of a text-entry role. "AXUnknown" stands for an
     /// element that reports no role at all.
     static let webEditorRoles: Set<String> = ["AXWebArea", "AXGroup", "AXScrollArea", "AXStaticText", "AXUnknown"]
@@ -348,7 +371,7 @@ struct DictationFieldMetadata {
     var usesWebEditorPath: Bool { !Self.pasteFallbackRoles.contains(role) }
 }
 
-struct DictationFieldSnapshot {
+struct DictationFieldSnapshot: Sendable {
     var text: String
     var selection: NSRange
 
@@ -374,6 +397,9 @@ enum DictationReplacementAcknowledgment {
 @MainActor
 protocol DictationDeliveryAdapter {
     var isTrusted: Bool { get }
+    /// Secure keyboard entry is on and held by this app (a focused password field), from the login session only:
+    /// no Accessibility read. Fails closed like `DictationFieldMetadata.secureEventInputOwnedBy`.
+    func secureKeyboardEntryHeld(by processIdentifier: Int32) -> Bool
     func requestPermission()
     func openSettings()
     func frontmostApplication() -> DictationDeliveryApplication?
@@ -384,7 +410,7 @@ protocol DictationDeliveryAdapter {
     func replaceSelectedText(_ text: String, in field: any DictationDeliveryField) -> DictationReplacementAcknowledgment
     func observeChanges(of field: any DictationDeliveryField, processIdentifier: Int32,
                         onEvent: @escaping @MainActor (DictationFieldObservationEvent) -> Void) -> (any ExternalCorrectionCancellation)?
-    func preparePaste(_ text: String, in field: any DictationDeliveryField, processIdentifier: Int32) throws -> any DictationPasteOperation
+    func preparePaste(_ text: String, in field: any DictationDeliveryField, processIdentifier: Int32) async throws -> any DictationPasteOperation
     /// Paste fallback: the app's AXManualAccessibility flag (Chromium and Electron), or nil when unreadable.
     func manualAccessibility(in application: DictationDeliveryApplication) -> Bool?
     /// Paste fallback, best effort: writes AXManualAccessibility, which makes Chromium and Electron apps
@@ -395,9 +421,9 @@ protocol DictationDeliveryAdapter {
     /// Whether one synthetic Command-V may be posted.
     var canPostPasteEvents: Bool { get }
     /// Paste fallback: a lazily provided clipboard lease plus one directed Command-V.
-    func prepareFallbackPaste(_ text: String, processIdentifier: Int32) throws -> any DictationPasteOperation
-    /// Website exclusions only, and only while a website is blocked: the addresses of the web documents that
-    /// contain the field. Ancestor roles and a web area's AXURL only; never any field's value.
+    func prepareFallbackPaste(_ text: String, processIdentifier: Int32) async throws -> any DictationPasteOperation
+    /// Document ancestry for website exclusions and to verify the app origin before requesting Codex focus.
+    /// Ancestor roles and a web area's AXURL only, never any field's value.
     func webDocumentURLs(containing field: any DictationDeliveryField) -> DictationWebDocumentLookup
     /// Undo, qualified fields only (their text was read at delivery): selects `range`, replaces it with `text`,
     /// then selects `finalSelection`. The only operation that moves the selection.
@@ -405,6 +431,15 @@ protocol DictationDeliveryAdapter {
                       in field: any DictationDeliveryField) -> DictationReplacementAcknowledgment
     /// Undo, paste fallback: one directed Command-Z to the process. False when it cannot be posted.
     func postUndoShortcut(processIdentifier: Int32) -> Bool
+    func inspectStartField(in application: DictationDeliveryApplication) async throws -> (any DictationDeliveryField, DictationFieldMetadata)
+    func matchesFocusedField(_ field: any DictationDeliveryField, in application: DictationDeliveryApplication) async -> Bool
+    func startSnapshot(of field: any DictationDeliveryField, maximumUTF16: Int) async throws -> DictationFieldSnapshot
+    func readSelectedTextRange(of field: any DictationDeliveryField) async -> NSRange?
+    func startWebDocumentURLs(containing field: any DictationDeliveryField) async -> DictationWebDocumentLookup
+    func requestCodexComposerFocus(in application: DictationDeliveryApplication, thread: any DictationDeliveryField,
+                                   websites: [String]) async -> (any DictationDeliveryField)?
+    func enableManualAccessibilityForStart(in application: DictationDeliveryApplication) async -> Bool
+    func restoreManualAccessibility(in application: DictationDeliveryApplication)
 }
 
 @MainActor
@@ -416,16 +451,19 @@ protocol DictationPasteOperation: AnyObject {
     /// data; afterwards nothing restores, not even on release. Returns whether the result is on the clipboard;
     /// false when a newer copy replaced it, which is left untouched.
     @discardableResult func leaveStagedTextOnPasteboard() -> Bool
-    /// True once something requested the staged text after `perform()`.
-    /// Evidence that the paste was read, not proof of what the destination inserted.
-    var stagedTextWasRead: Bool { get }
+    /// True while the staged item still belongs to this paste.
+    var ownsStagedText: Bool { get }
+    /// True once any reader has caused the lazy provider to supply the staged text.
+    var stagedTextWasMaterialized: Bool { get }
 }
 
 extension DictationPasteOperation {
-    var stagedTextWasRead: Bool { false }
+    var ownsStagedText: Bool { false }
+    var stagedTextWasMaterialized: Bool { false }
 }
 
 extension DictationDeliveryAdapter {
+    func secureKeyboardEntryHeld(by processIdentifier: Int32) -> Bool { false }
     /// Existing adapters remain unsupported until their notifications are qualified.
     func observeChanges(of field: any DictationDeliveryField, processIdentifier: Int32,
                         onEvent: @escaping @MainActor (DictationFieldObservationEvent) -> Void) -> (any ExternalCorrectionCancellation)? { nil }
@@ -448,13 +486,43 @@ extension DictationDeliveryAdapter {
     func replaceRange(_ range: NSRange, with text: String, finalSelection: NSRange,
                       in field: any DictationDeliveryField) -> DictationReplacementAcknowledgment { .rejected }
     func postUndoShortcut(processIdentifier: Int32) -> Bool { false }
+
+    func inspectStartField(in application: DictationDeliveryApplication) async throws -> (any DictationDeliveryField, DictationFieldMetadata) {
+        let field = try focusedField(in: application)
+        return (field, try metadata(for: field))
+    }
+
+    func matchesFocusedField(_ field: any DictationDeliveryField, in application: DictationDeliveryApplication) async -> Bool {
+        guard let focused = try? focusedField(in: application) else { return false }
+        return sameField(field, focused)
+    }
+
+    func startSnapshot(of field: any DictationDeliveryField, maximumUTF16: Int) async throws -> DictationFieldSnapshot {
+        try snapshot(of: field, maximumUTF16: maximumUTF16)
+    }
+
+    func readSelectedTextRange(of field: any DictationDeliveryField) async -> NSRange? { selectedTextRange(of: field) }
+    func startWebDocumentURLs(containing field: any DictationDeliveryField) async -> DictationWebDocumentLookup {
+        webDocumentURLs(containing: field)
+    }
+
+    func requestCodexComposerFocus(in application: DictationDeliveryApplication, thread: any DictationDeliveryField,
+                                   websites: [String]) async -> (any DictationDeliveryField)? { nil }
+
+    func enableManualAccessibilityForStart(in application: DictationDeliveryApplication) async -> Bool {
+        manualAccessibility(in: application) != true && setManualAccessibility(true, in: application)
+    }
+
+    func restoreManualAccessibility(in application: DictationDeliveryApplication) {
+        _ = setManualAccessibility(false, in: application)
+    }
 }
 
-/// Paste fallback timing. Injectable so tests need not wait for real clipboard readers.
+/// Paste fallback timing, injectable for tests.
 struct DictationPasteTiming: Sendable {
-    /// How long to wait for the destination to request the staged text.
+    /// How long to wait for the destination caret to reach the end of the staged text.
     var evidenceTimeout: Duration = .seconds(2)
-    /// Delay after the first read before the clipboard is restored.
+    /// Delay after observing the caret before the clipboard is restored.
     var settleDelay: Duration = .milliseconds(300)
     var pollInterval: Duration = .milliseconds(20)
 
@@ -466,18 +534,13 @@ struct DictationPasteTiming: Sendable {
 /// asynchronously after the write, so a single immediate retry usually still finds nothing; without this
 /// wait every Start in Slack, VS Code, Discord or Chrome would turn the mode on, fail, and turn it off again.
 ///
-/// Why the wait blocks instead of suspending: capture is synchronous on the main actor. The coordinator
-/// calls it inside `start()` before it presents any UI, before `.starting`, and before its operation task
-/// begins the microphone, and it does not await around it. An asynchronous capture would add an in-between
-/// state that Start's reentrancy guards, `reservesCapture` (also checked by brief hold-to-record), cancel,
-/// shutdown and New Draft would all have to handle, and every synchronous caller would change. So the poll
-/// sleeps on the main thread, and only here.
-///
-/// Accepted Start-latency cost, in this case only: at most `timeout` (400 ms) of sleeping, measured on a
+/// The bounded wait suspends Start while the main actor and microphone pre-roll stay available. It spends at most
+/// `timeout` (400 ms) sleeping, measured on a
 /// monotonic clock from the write, plus the AX round trip of the poll in progress at the deadline (each AX
 /// call is bounded by the 0.25 s messaging timeout). The wait stops at the first acceptable field, secure
 /// field, terminal input or change of frontmost app. Native apps, fields exposed without the write, apps that
-/// already report the mode on, and captures that share an earlier grant never wait at all.
+/// already report the mode on, and captures that share an earlier grant never wait for a mode change.
+/// Codex shares this time budget when its web view or the active thread's composer is gaining focus.
 struct DictationAccessibilityWarmUp: Sendable {
     static let standardPollInterval: Duration = .milliseconds(50)
     static let standardTimeout: Duration = .milliseconds(400)
@@ -488,10 +551,8 @@ struct DictationAccessibilityWarmUp: Sendable {
     var timeout: Duration = Self.standardTimeout
     /// Monotonic time for the deadline. Tests inject a virtual clock that advances only when `sleep` runs.
     var now: @MainActor @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
-    /// Blocks the calling thread, which is the main thread during Start.
-    var sleep: @MainActor @Sendable (Duration) -> Void = { duration in
-        let components = duration.components
-        Thread.sleep(forTimeInterval: Double(components.seconds) + Double(components.attoseconds) / 1e18)
+    var sleep: @MainActor @Sendable (Duration) async -> Void = { duration in
+        try? await Task.sleep(for: duration)
     }
 
     /// Waited polls at most: the timeout split into whole intervals, rounded up. This caps the loop even if
@@ -533,7 +594,7 @@ final class DictationDeliveryService {
     private let ownProcessIdentifier: Int32
     private let excludedBundleIdentifiers: Set<String>
     private var receipts: [UUID: DictationDeliveryReceipt] = [:]
-    private var inFlightDeliveryID: UUID?
+    private var inFlightDelivery: (id: UUID, target: ObjectIdentifier)?
     private let correctionScheduler: any ExternalCorrectionScheduling
     private var correctionLease: ExternalCorrectionLease?
     private let pasteTiming: DictationPasteTiming
@@ -589,14 +650,29 @@ final class DictationDeliveryService {
     func openAccessibilitySettings() { adapter.openSettings() }
 
     func captureTarget(pasteIntoOtherApps: Bool = false,
-                       exclusions: DictationUserExclusions = .empty) -> DictationCaptureResult {
-        captureForStart(contextSettings: DictationContextSettings(), pasteIntoOtherApps: pasteIntoOtherApps,
-                        exclusions: exclusions).target
+                       exclusions: DictationUserExclusions = .empty) async -> DictationCaptureResult {
+        await captureForStart(contextSettings: DictationContextSettings(), pasteIntoOtherApps: pasteIntoOtherApps,
+                              exclusions: exclusions).target
     }
 
     /// True for the built-in password managers and for apps the user blocked.
     func isExcluded(_ bundleIdentifier: String, exclusions: DictationUserExclusions) -> Bool {
         excludedBundleIdentifiers.contains(bundleIdentifier) || exclusions.applications.contains(bundleIdentifier)
+    }
+
+    /// Whether the microphone may turn on before the destination check (see `MicrophonePreroll`). Decided from
+    /// the app in front alone, never an Accessibility read: not a password manager or an app the user blocked, and
+    /// not an app holding secure keyboard entry (a password field has focus). Starting it lights the microphone
+    /// indicator and can switch a headset to its call profile, so the obvious refusals never get that far.
+    func applicationAtStart() -> DictationDeliveryApplication? { adapter.frontmostApplication() }
+
+    func mayStartMicrophoneEarly(in app: DictationDeliveryApplication?, exclusions: DictationUserExclusions) -> Bool {
+        // No identifiable app in front: the destination check records Copy-only then, so the words count too.
+        guard let app else { return true }
+        // Keystorm's own window records like any other recording.
+        if app.processIdentifier == ownProcessIdentifier || app.bundleIdentifier == ownBundleIdentifier { return true }
+        return !isExcluded(app.bundleIdentifier, exclusions: exclusions) &&
+            !adapter.secureKeyboardEntryHeld(by: app.processIdentifier)
     }
 
     /// Snapshots the starting app identity, then revalidates the qualified destination.
@@ -607,7 +683,13 @@ final class DictationDeliveryService {
     /// access) and blocked websites (checked from the focused field's page address once the field is known).
     func captureForStart(contextSettings: DictationContextSettings,
                          pasteIntoOtherApps: Bool = false,
-                         exclusions: DictationUserExclusions = .empty) -> DictationStartCapture {
+                         exclusions: DictationUserExclusions = .empty) async -> DictationStartCapture {
+        await captureForStart(in: applicationAtStart(), contextSettings: contextSettings,
+                              pasteIntoOtherApps: pasteIntoOtherApps, exclusions: exclusions)
+    }
+
+    func captureForStart(in app: DictationDeliveryApplication?, contextSettings: DictationContextSettings,
+                         pasteIntoOtherApps: Bool, exclusions: DictationUserExclusions) async -> DictationStartCapture {
         stopCorrectionObservation()
         #if DEBUG
         // Isolated file-audio accuracy runs measure the text, not the destination: with this set, the app in front
@@ -617,7 +699,7 @@ final class DictationDeliveryService {
             return DictationStartCapture(target: .unavailable(.noExternalApplication), context: nil)
         }
         #endif
-        guard let app = adapter.frontmostApplication(),
+        guard let app,
               app.processIdentifier != ownProcessIdentifier,
               app.bundleIdentifier != ownBundleIdentifier else {
             return DictationStartCapture(target: .unavailable(.noExternalApplication), context: nil)
@@ -630,7 +712,7 @@ final class DictationDeliveryService {
             return DictationStartCapture(target: .unavailable(.copyOnlyApplication), context: nil,
                                          applicationBundleIdentifier: app.bundleIdentifier)
         }
-        let target = captureTarget(in: app, pasteIntoOtherApps: pasteIntoOtherApps, websites: exclusions.websites)
+        let target = await captureTarget(in: app, pasteIntoOtherApps: pasteIntoOtherApps, websites: exclusions.websites)
         guard contextSettings.mode != .off else {
             return DictationStartCapture(target: target, context: nil, applicationBundleIdentifier: app.bundleIdentifier)
         }
@@ -659,21 +741,37 @@ final class DictationDeliveryService {
         return DictationWebsiteExclusion.verdict(adapter.webDocumentURLs(containing: field), blockedDomains: websites)
     }
 
+    private func startWebsiteVerdict(for field: any DictationDeliveryField, websites: [String]) async -> DictationWebsiteVerdict {
+        guard !websites.isEmpty else { return .notChecked }
+        return DictationWebsiteExclusion.verdict(await adapter.startWebDocumentURLs(containing: field), blockedDomains: websites)
+    }
+
+    private func checkFocusedField(_ field: any DictationDeliveryField, in app: DictationDeliveryApplication) async -> Bool {
+        guard !Task.isCancelled, applicationIsStillFrontmost(app),
+              await adapter.matchesFocusedField(field, in: app) else { return false }
+        return !Task.isCancelled && applicationIsStillFrontmost(app)
+    }
+
+    private func applicationIsStillFrontmost(_ app: DictationDeliveryApplication) -> Bool {
+        guard let front = adapter.frontmostApplication() else { return false }
+        return front.processIdentifier == app.processIdentifier && front.bundleIdentifier == app.bundleIdentifier
+    }
+
     private func captureTarget(in app: DictationDeliveryApplication, pasteIntoOtherApps: Bool,
-                               websites: [String]) -> DictationCaptureResult {
+                               websites: [String]) async -> DictationCaptureResult {
         if DictationContextPolicy.terminalBundleIdentifiers.contains(app.bundleIdentifier) {
             // Terminal dictation is useful, but context reads and automatic delivery remain disabled.
             return .unavailable(.copyOnlyApplication)
         }
         guard adapter.isTrusted else { return .unavailable(.accessibilityPermission) }
+        guard !Task.isCancelled, applicationIsStillFrontmost(app) else { return .unavailable(.targetChanged) }
         // Qualify app adapters explicitly. Unknown/browser fields are never inspected for context.
         guard app.bundleIdentifier == "com.apple.TextEdit" else {
             guard pasteIntoOtherApps else { return .unavailable(.unsupportedApplication) }
-            return capturePasteFallback(in: app, websites: websites)
+            return await capturePasteFallback(in: app, websites: websites)
         }
         do {
-            let field = try adapter.focusedField(in: app)
-            let metadata = try adapter.metadata(for: field)
+            let (field, metadata) = try await adapter.inspectStartField(in: app)
             if let secure = metadata.secureFailure { return .unavailable(secure) }
             guard metadata.processIdentifier == app.processIdentifier, metadata.supportsInsertion else {
                 #if DEBUG
@@ -688,14 +786,15 @@ final class DictationDeliveryService {
                 return .unavailable(.unsupportedField)
             }
             // Before any field text is read.
-            switch websiteVerdict(for: field, websites: websites) {
+            switch await startWebsiteVerdict(for: field, websites: websites) {
             case .blocked: return .unavailable(.excludedWebsite)
             case .unverified: return .unavailable(.unverifiedWebsite)
             case .notChecked, .notWebContent, .allowed: break
             }
-            let snapshot = try adapter.snapshot(of: field, maximumUTF16: Self.maximumFieldUTF16)
+            guard !Task.isCancelled else { return .unavailable(.targetChanged) }
+            let snapshot = try await adapter.startSnapshot(of: field, maximumUTF16: Self.maximumFieldUTF16)
             guard snapshot.isValid(maximumUTF16: Self.maximumFieldUTF16) else { return .unavailable(.unavailableField) }
-            guard isStillFocused(field, application: app) else { return .unavailable(.targetChanged) }
+            guard await checkFocusedField(field, in: app) else { return .unavailable(.targetChanged) }
             return .ready(DictationCapturedTarget(
                 descriptor: DictationDestinationDescriptor(appName: app.name, bundleIdentifier: app.bundleIdentifier,
                     processIdentifier: app.processIdentifier, capturedAt: Date()),
@@ -713,18 +812,23 @@ final class DictationDeliveryService {
     /// field is exposed without it and the app does not already report it on. Keystorm then turns it
     /// off again when this capture fails, or once the capture is delivered, released or dropped.
     ///
-    /// Only the path that writes the attribute may wait: everything before the write returns at once.
-    private func capturePasteFallback(in app: DictationDeliveryApplication, websites: [String]) -> DictationCaptureResult {
+    /// Codex may also need a short wait for its own composer to receive keyboard focus.
+    private func capturePasteFallback(in app: DictationDeliveryApplication, websites: [String]) async -> DictationCaptureResult {
+        // Codex can expose the conversation region before its editor and rejects AXManualAccessibility.
+        // Keep discovery within Start. Never look for a replacement destination at Finish.
+        if app.bundleIdentifier == "com.openai.codex" {
+            return await pollForRequestedField(in: app, grant: nil, websites: websites)
+        }
         // A capture made while an earlier capture's grant is still in effect shares that grant.
         let existing = activeManualAccessibilityGrant(for: app.processIdentifier)
-        let first = pasteFallbackAttempt(in: app, grant: existing, websites: websites)
+        let first = await pasteFallbackAttempt(in: app, grant: existing, websites: websites)
         guard case .notFound(let failure) = first else { return first.result }
         // Chromium and Electron build their tree only on request. Never write when the app already reports
         // it on (VoiceOver, another assistive app, or an earlier capture of ours), or when the write fails.
-        guard existing == nil, adapter.manualAccessibility(in: app) != true,
-              adapter.setManualAccessibility(true, in: app) else { return .unavailable(failure) }
+        guard !Task.isCancelled, existing == nil, applicationIsStillFrontmost(app),
+              await adapter.enableManualAccessibilityForStart(in: app) else { return .unavailable(failure) }
         let grant = DictationManualAccessibilityGrant(application: app, adapter: adapter)
-        let result = pollForRequestedField(in: app, grant: grant, websites: websites)
+        let result = await pollForRequestedField(in: app, grant: grant, websites: websites)
         guard case .ready = result else {
             grant.restore()
             return result
@@ -733,7 +837,7 @@ final class DictationDeliveryService {
         return result
     }
 
-    /// After Keystorm turned AXManualAccessibility on: polls with the same metadata checks as the first
+    /// While Codex is resolving focus or after enabling AXManualAccessibility, poll with the same checks as the first
     /// attempt, immediately and then every `pollInterval`, until `timeout` of sleeping is spent (see
     /// `DictationAccessibilityWarmUp` for why this blocks and what it costs). Any final answer ends the wait
     /// at once: an acceptable field, a secure field or blocked website (both still block recording), a terminal
@@ -741,23 +845,22 @@ final class DictationDeliveryService {
     /// which is never waited out. An unreadable page address keeps polling, since it may become readable as the
     /// tree is built. Otherwise the last not-found failure is returned, and the caller turns the mode off again.
     private func pollForRequestedField(in app: DictationDeliveryApplication,
-                                       grant: DictationManualAccessibilityGrant,
-                                       websites: [String]) -> DictationCaptureResult {
+                                       grant: DictationManualAccessibilityGrant?,
+                                       websites: [String]) async -> DictationCaptureResult {
         let warmUp = accessibilityWarmUp
         let deadline = warmUp.now().advanced(by: warmUp.timeout)
-        var attempt = pasteFallbackAttempt(in: app, grant: grant, websites: websites)
+        let codex = app.bundleIdentifier == "com.openai.codex" ? CodexFocusRecovery() : nil
+        var attempt = await pasteFallbackAttempt(in: app, grant: grant, websites: websites, codex: codex)
         var waitedPolls = 0
         while case .notFound = attempt, waitedPolls < warmUp.maximumWaitedPolls {
             let remaining = warmUp.now().duration(to: deadline)
             guard remaining > .zero else { break }
-            warmUp.sleep(min(warmUp.pollInterval, remaining))
+            await warmUp.sleep(min(warmUp.pollInterval, remaining))
             waitedPolls += 1
             // The user may have switched apps while the tree was being built. Never keep polling, or capture,
             // a destination they left; the field check alone would still find the old app's focused element.
-            guard let front = adapter.frontmostApplication(),
-                  front.processIdentifier == app.processIdentifier,
-                  front.bundleIdentifier == app.bundleIdentifier else { return .unavailable(.targetChanged) }
-            attempt = pasteFallbackAttempt(in: app, grant: grant, websites: websites)
+            guard !Task.isCancelled, applicationIsStillFrontmost(app) else { return .unavailable(.targetChanged) }
+            attempt = await pasteFallbackAttempt(in: app, grant: grant, websites: websites, codex: codex)
         }
         return attempt.result
     }
@@ -775,37 +878,70 @@ final class DictationDeliveryService {
         }
     }
 
+    private final class CodexFocusRecovery {
+        var firstField: (any DictationDeliveryField)?
+        var request: (thread: any DictationDeliveryField, editor: any DictationDeliveryField)?
+    }
+
     private func pasteFallbackAttempt(in app: DictationDeliveryApplication,
                                       grant: DictationManualAccessibilityGrant?,
-                                      websites: [String]) -> PasteFallbackAttempt {
+                                      websites: [String], codex: CodexFocusRecovery? = nil) async -> PasteFallbackAttempt {
+        guard !Task.isCancelled else { return .final(.unavailable(.targetChanged)) }
         let field: any DictationDeliveryField
         let metadata: DictationFieldMetadata
         do {
             // No focused element means no destination: never an app-level blind paste.
-            field = try adapter.focusedField(in: app)
-            metadata = try adapter.metadata(for: field)
+            (field, metadata) = try await adapter.inspectStartField(in: app)
         } catch {
             return .notFound(.unavailableField)
         }
         if let secure = metadata.secureFailure { return .final(.unavailable(secure)) }
         // Never look through another process's element tree, not even for its page address.
-        guard metadata.processIdentifier == app.processIdentifier else { return .notFound(.unsupportedField) }
+        guard metadata.processIdentifier == app.processIdentifier else {
+            return codex == nil ? .notFound(.unsupportedField) : .final(.unavailable(.targetChanged))
+        }
         // A blocked website blocks recording whatever the focused element is, terminal inputs included.
-        let website = websiteVerdict(for: field, websites: websites)
+        let website = await startWebsiteVerdict(for: field, websites: websites)
         if website == .blocked { return .final(.unavailable(.excludedWebsite)) }
         // Terminals are Copy-only, also inside editors and web apps: a multi-line paste can run as shell input.
         guard !metadata.isTerminalInput else { return .final(.unavailable(.copyOnlyApplication)) }
-        // Fails safe: no paste and no context. Not final, because the address may appear as the tree is built.
+        // A missing caret or page address can clear on the next poll. It never allows a different
+        // field to take over, even in the same process. Only the exact requested composer may gain focus.
+        if let codex {
+            if let request = codex.request {
+                if adapter.sameField(field, request.thread) { return .notFound(.unavailableField) }
+                guard adapter.sameField(field, request.editor), metadata.role == "AXTextArea" else {
+                    return .final(.unavailable(.targetChanged))
+                }
+            } else if let first = codex.firstField {
+                guard adapter.sameField(field, first) else { return .final(.unavailable(.targetChanged)) }
+            } else {
+                codex.firstField = field
+            }
+        }
         guard website != .unverified else { return .notFound(.unverifiedWebsite) }
-        guard metadata.acceptsPasteFallback else { return .notFound(.unsupportedField) }
+        if let codex, codex.request == nil, metadata.role == "AXGroup",
+           metadata.subrole == "AXLandmarkRegion", metadata.isEnabled {
+            guard adapter.canPostPasteEvents else { return .final(.unavailable(.accessibilityPermission)) }
+            guard await checkFocusedField(field, in: app) else { return .final(.unavailable(.targetChanged)) }
+            guard let editor = await adapter.requestCodexComposerFocus(in: app, thread: field, websites: websites) else {
+                return .final(.unavailable(.unsupportedField))
+            }
+            codex.request = (field, editor)
+            return .notFound(.unavailableField)
+        }
+        guard metadata.acceptsPasteFallback else {
+            return codex == nil ? .notFound(.unsupportedField) : .final(.unavailable(.unsupportedField))
+        }
         guard adapter.canPostPasteEvents else { return .final(.unavailable(.accessibilityPermission)) }
-        let selection = adapter.selectedTextRange(of: field).flatMap { range in
+        let selection = (await adapter.readSelectedTextRange(of: field)).flatMap { range in
             range.location >= 0 && range.length >= 0 && range.location != NSNotFound ? range : nil
         }
         // A web or rich-text editor without a text-entry role needs a readable caret: it is the only check
         // that the paste lands where it was captured.
-        if metadata.usesWebEditorPath, selection == nil { return .notFound(.unsupportedField) }
-        guard isStillFocused(field, application: app) else { return .final(.unavailable(.targetChanged)) }
+        if metadata.usesWebEditorPath || codex != nil, selection == nil { return .notFound(.unsupportedField) }
+        if codex?.request != nil, selection?.length != 0 { return .final(.unavailable(.targetChanged)) }
+        guard await checkFocusedField(field, in: app) else { return .final(.unavailable(.targetChanged)) }
         return .final(.ready(DictationCapturedTarget(pasteFallback: DictationDestinationDescriptor(
                 appName: app.name, bundleIdentifier: app.bundleIdentifier,
                 processIdentifier: app.processIdentifier, capturedAt: Date()),
@@ -827,25 +963,33 @@ final class DictationDeliveryService {
 
     /// `exclusions` are the user's exclusions as they are now, at Finish: an app or website blocked during the
     /// recording is never written to, and neither is an excluded app that focus moved into.
-    func deliver(_ text: String, to target: DictationCapturedTarget, deliveryID: UUID,
+    func deliver(_ requestedText: String, to target: DictationCapturedTarget, deliveryID: UUID,
                  exclusions: DictationUserExclusions = .empty) async -> DictationDeliveryReceipt {
         // Return the original acknowledgment for a duplicate UUID; never write twice.
         if let existing = receipts[deliveryID] { return existing }
+        let targetID = ObjectIdentifier(target)
+        if let inFlightDelivery {
+            let message = "Another insertion is still being confirmed. Check the destination before starting again."
+            if inFlightDelivery.target == targetID || inFlightDelivery.id == deliveryID {
+                if inFlightDelivery.target != targetID { target.releaseManualAccessibility() }
+                return DictationDeliveryReceipt(deliveryID: deliveryID, outcome: .failed, message: message,
+                                                destination: target.descriptor)
+            }
+            target.releaseManualAccessibility()
+            return record(.failed, message, target: target, deliveryID: deliveryID)
+        }
         stopCorrectionObservation()
         if target.attemptedReceipt != nil {
             return record(.failed, "This destination has already been attempted. Check the destination before starting a new dictation.",
                           target: target, deliveryID: deliveryID)
         }
         // Whatever the outcome, accessibility mode Keystorm turned on for this capture ends with its delivery.
-        // Placed after the attempted check: a target whose own delivery is still in flight is already marked
-        // attempted (before any await), so only that delivery releases it. Every later exit makes this target
-        // unusable, including the in-flight and ownership refusals below, which never concern the in-flight one.
+        // Only this delivery releases its target while it is backing up the clipboard or confirming insertion.
         defer { target.releaseManualAccessibility() }
-        guard inFlightDeliveryID == nil else {
-            return record(.failed, "Another insertion is still being confirmed. Check the destination before starting again.", target: target, deliveryID: deliveryID)
-        }
-        inFlightDeliveryID = deliveryID
-        defer { inFlightDeliveryID = nil }
+        inFlightDelivery = (deliveryID, targetID)
+        defer { inFlightDelivery = nil }
+        // Read before the new attempt replaces it: a dictation that starts where the last one ended continues it.
+        let preceding = precedingCharacter(for: target, previous: currentLastInsertion())
         // A new attempt supersedes the previous insertion: only the newest one can be undone.
         forgetLastInsertion()
         guard target.ownerID == ownerID else {
@@ -854,10 +998,13 @@ final class DictationDeliveryService {
         guard !Task.isCancelled else {
             return record(.failed, "Insertion was cancelled before any text was sent.", target: target, deliveryID: deliveryID)
         }
-        guard !text.isEmpty, text.utf16.count <= Self.maximumInsertionUTF16 else {
+        guard !requestedText.isEmpty, requestedText.utf16.count <= Self.maximumInsertionUTF16 else {
             return record(.failed, "The result is empty or too large for automatic insertion. Copy it instead.",
                           target: target, deliveryID: deliveryID)
         }
+        // "one. Two", not "one.Two". The space is part of the insertion, so Undo removes it too.
+        let text = requestedText.utf16.count < Self.maximumInsertionUTF16 ?
+            DictationSpacing.spaced(requestedText, after: preceding) : requestedText
         if let refusal = exclusionRefusal(for: target, exclusions: exclusions) {
             return record(refusal.outcome, refusal.message, target: target, deliveryID: deliveryID)
         }
@@ -907,7 +1054,7 @@ final class DictationDeliveryService {
                 guard metadata.supportsPaste else {
                     return record(.failed, "This field has no supported insertion method.", target: target, deliveryID: deliveryID)
                 }
-                paste = try adapter.preparePaste(text, in: target.field, processIdentifier: app.processIdentifier)
+                paste = try await adapter.preparePaste(text, in: target.field, processIdentifier: app.processIdentifier)
                 // Clipboard providers can take time to materialize. Validate the complete target again after staging.
                 let latest = try adapter.snapshot(of: target.field, maximumUTF16: Self.maximumFieldUTF16)
                 let latestMetadata = try adapter.metadata(for: target.field)
@@ -946,8 +1093,12 @@ final class DictationDeliveryService {
                    after.isValid(maximumUTF16: Self.maximumFieldUTF16),
                    after.text.utf8.elementsEqual(expected.utf8) {
                     mayRestoreClipboard = true
+                    // Learning watches the dictated words themselves, not the space Keystorm put in front of them,
+                    // so the anchor matches the revision text the coordinator observes with.
+                    let addedSpace = text.utf16.count - requestedText.utf16.count
                     target.confirmedCorrectionAnchor = ExternalCorrectionAnchor(fieldText: expected,
-                        insertedRange: NSRange(location: current.selection.location, length: text.utf16.count), originalText: text)
+                        insertedRange: NSRange(location: current.selection.location + addedSpace,
+                                               length: requestedText.utf16.count), originalText: requestedText)
                     target.confirmedCorrectionDeliveryID = deliveryID
                     // Exact range, replaced text and the field's resulting text: enough to undo without guessing.
                     recordInsertion(deliveryID: deliveryID, target: target, text: text, method: .range(
@@ -964,6 +1115,8 @@ final class DictationDeliveryService {
                               target: target, deliveryID: deliveryID)
             }
             return pending
+        } catch is DictationClipboardUnavailableError {
+            return record(.failed, Self.clipboardKeptMessage, target: target, deliveryID: deliveryID, clipboardMustBeKept: true)
         } catch {
             return record(.failed, "The destination could not be validated. Copy the result instead.", target: target, deliveryID: deliveryID)
         }
@@ -992,12 +1145,14 @@ final class DictationDeliveryService {
         }
         let paste: any DictationPasteOperation
         do {
-            paste = try adapter.prepareFallbackPaste(text, processIdentifier: app.processIdentifier)
+            paste = try await adapter.prepareFallbackPaste(text, processIdentifier: app.processIdentifier)
+        } catch is DictationClipboardUnavailableError {
+            return record(.failed, Self.clipboardKeptMessage, target: target, deliveryID: deliveryID, clipboardMustBeKept: true)
         } catch {
-            return record(.failed, "The clipboard could not be prepared safely. Nothing was pasted; copy the result instead.",
+            return record(.failed, "The paste could not be prepared. Nothing was pasted; copy the result instead.",
                           target: target, deliveryID: deliveryID)
         }
-        // Until a Command-V is posted, and after a confirmed read, every exit restores the user's clipboard,
+        // Until a Command-V is posted, and after a confirmed paste, every exit restores the user's clipboard,
         // and only while the lease still owns it. A sent but unconfirmed paste hands the result over instead.
         var restoresClipboard = true
         defer { if restoresClipboard { paste.restoreIfOwned() } }
@@ -1009,6 +1164,12 @@ final class DictationDeliveryService {
         if let refusal = websiteRefusal(for: target.field, websites: websites) {
             return record(refusal.outcome, refusal.message, target: target, deliveryID: deliveryID)
         }
+        // A field that did not expose a selection at Start may make it available before the shortcut.
+        let selectionBefore = target.pasteSelection ?? Self.validSelection(adapter.selectedTextRange(of: target.field))
+        if target.pasteSelection == nil, !isStillFocused(target.field, application: app) {
+            return record(.targetChanged, "The destination changed before pasting. Copy the result instead.",
+                          target: target, deliveryID: deliveryID)
+        }
         guard !Task.isCancelled else {
             return record(.failed, "Insertion was cancelled before any text was sent.", target: target, deliveryID: deliveryID)
         }
@@ -1019,20 +1180,13 @@ final class DictationDeliveryService {
             return record(.failed, "Paste was not sent because clipboard ownership or event access changed.",
                           target: target, deliveryID: deliveryID)
         }
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: pasteTiming.evidenceTimeout)
-        while !paste.stagedTextWasRead, clock.now < deadline, !Task.isCancelled {
-            try? await Task.sleep(for: pasteTiming.pollInterval)
-        }
-        if paste.stagedTextWasRead {
-            // Let the destination finish reading before the original clipboard returns.
-            try? await Task.sleep(for: pasteTiming.settleDelay)
-            // Where the caret ended up, as a number only: Undo later requires it to still be exactly there.
+        if let caret = await waitForPastedCaret(afterInserting: text, at: selectionBefore, paste: paste,
+                                               in: target.field, application: app) {
             recordInsertion(deliveryID: deliveryID, target: target, text: text, method: .shortcut(
-                before: target.pasteSelection, after: Self.validSelection(adapter.selectedTextRange(of: target.field))))
+                before: selectionBefore, after: caret))
             return record(.pasted, "Pasted into \(target.descriptor.appName).", target: target, deliveryID: deliveryID)
         }
-        // Sent, but no read evidence by the deadline (or cancelled after posting). The destination may still
+        // Sent, but the destination could not be confirmed. It may still
         // paste late, and it must never read a restored, unrelated clipboard: leave the result there instead,
         // so the user can simply press Command-V. Nothing restores the original clipboard after this point.
         restoresClipboard = false
@@ -1047,6 +1201,30 @@ final class DictationDeliveryService {
                       "The result is on the clipboard. Check \(name) before pasting again. " +
                       "Your previous clipboard was not restored.",
                       target: target, deliveryID: deliveryID)
+    }
+
+    private func waitForPastedCaret(afterInserting text: String, at before: NSRange?, paste: any DictationPasteOperation,
+                                   in field: any DictationDeliveryField, application app: DictationDeliveryApplication) async -> NSRange? {
+        guard let before else { return nil }
+        let (end, overflow) = before.location.addingReportingOverflow(text.utf16.count)
+        guard !overflow, end != NSNotFound else { return nil }
+        let expected = NSRange(location: end, length: 0)
+        let deadline = ContinuousClock.now.advanced(by: pasteTiming.evidenceTimeout)
+        while ContinuousClock.now < deadline, !Task.isCancelled, applicationIsStillFrontmost(app), paste.ownsStagedText {
+            // A clipboard manager or Universal Clipboard can materialize the text before the destination reads it.
+            // Only the expected caret in the original focused field can corroborate that read.
+            if paste.stagedTextWasMaterialized,
+               await adapter.readSelectedTextRange(of: field) == expected {
+                guard await checkFocusedField(field, in: app), ContinuousClock.now < deadline,
+                      paste.ownsStagedText else { return nil }
+                try? await Task.sleep(for: pasteTiming.settleDelay)
+                return !Task.isCancelled && paste.ownsStagedText ? expected : nil
+            }
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else { break }
+            try? await Task.sleep(for: min(pasteTiming.pollInterval, remaining))
+        }
+        return nil
     }
 
     private struct DeliveryRefusal {
@@ -1165,6 +1343,18 @@ final class DictationDeliveryService {
         undoState.publish(destinationName: nil)
     }
 
+    /// The character the insertion follows. TextEdit's was read at Start. Other apps' field text is never read,
+    /// so only Keystorm's own last insertion counts: same app, same field, and the caret still where it left it.
+    private func precedingCharacter(for target: DictationCapturedTarget, previous: LastInsertion?) -> Character? {
+        if target.strategy == .qualifiedTextEdit { return target.precedingCharacter }
+        guard let previous, previous.descriptor.processIdentifier == target.descriptor.processIdentifier,
+              previous.descriptor.bundleIdentifier == target.descriptor.bundleIdentifier,
+              case .shortcut(_, let after) = previous.method, let after, after.length == 0,
+              let start = target.pasteSelection, start.length == 0, start.location == after.location,
+              adapter.sameField(previous.field, target.field) else { return nil }
+        return previous.text.last
+    }
+
     private func recordInsertion(deliveryID: UUID, target: DictationCapturedTarget, text: String,
                                  method: LastInsertion.Method) {
         lastInsertion = LastInsertion(deliveryID: deliveryID, descriptor: target.descriptor, field: target.field,
@@ -1204,7 +1394,7 @@ final class DictationDeliveryService {
         func refuse(_ reason: String) -> DictationUndoReceipt {
             DictationUndoReceipt(outcome: .refused, message: reason + " Nothing was changed.", destination: record.descriptor)
         }
-        guard !undoInFlight, inFlightDeliveryID == nil else { return refuse("Another insertion or undo is still in progress.") }
+        guard !undoInFlight, inFlightDelivery == nil else { return refuse("Another insertion or undo is still in progress.") }
         undoInFlight = true
         defer { undoInFlight = false }
         // The undo is a change the user asked for, not a correction to learn from.
@@ -1330,10 +1520,15 @@ final class DictationDeliveryService {
         return adapter.sameField(field, focused)
     }
 
+    static let clipboardKeptMessage = "Your clipboard holds something Keystorm could not set aside safely, so nothing " +
+        "was pasted and your clipboard was left as it is. Use Copy to copy the result."
+
     private func record(_ outcome: DictationDeliveryOutcome, _ message: String,
-                        target: DictationCapturedTarget, deliveryID: UUID) -> DictationDeliveryReceipt {
+                        target: DictationCapturedTarget, deliveryID: UUID,
+                        clipboardMustBeKept: Bool = false) -> DictationDeliveryReceipt {
         let receipt = DictationDeliveryReceipt(deliveryID: deliveryID, outcome: outcome, message: message,
-                                              destination: target.descriptor)
+                                              destination: target.descriptor,
+                                              clipboardMustBeKept: clipboardMustBeKept ? true : nil)
         receipts[deliveryID] = receipt
         target.attemptedReceipt = receipt
         return receipt
@@ -1342,10 +1537,62 @@ final class DictationDeliveryService {
 
 private enum DictationAXError: Error { case unavailable, unsupported, exceedsLimit }
 
+/// Only the active thread's footer can supply a composer. Don't search the transcript, sidebars,
+/// other web views, or a window for a text field. Unknown layouts stay copy-only.
+enum CodexComposer {
+    /// Codex can also host websites. A matching CSS class in a page or frame is not a trusted composer.
+    nonisolated static func isAppDocument(_ lookup: DictationWebDocumentLookup) -> Bool {
+        guard case .webContent(let documents) = lookup, documents.count == 1, let url = documents[0] else { return false }
+        return url.scheme == "app" && url.host == "-" && url.port == nil && url.user == nil && url.password == nil
+    }
+
+    nonisolated static func locate<Node>(in thread: Node, role: (Node) throws -> String,
+                                         classes: (Node) throws -> [String],
+                                         children: (Node) throws -> [Node]) rethrows -> Node? {
+        guard try classes(thread).contains("thread-scroll-container") else { return nil }
+        let siblings = try children(thread)
+        guard siblings.count <= 12 else { return nil }
+        let footers = try siblings.filter { node in
+            try role(node) == "AXGroup" && classes(node).contains { $0.hasPrefix("footer-") }
+        }
+        guard footers.count == 1 else { return nil }
+        var groups = footers
+        var remaining = 32
+        var editor: Node?
+        for _ in 0..<10 {
+            if groups.isEmpty { return editor }
+            var next: [Node] = []
+            for group in groups {
+                let body = try classes(group).contains { $0.hasPrefix("ComposerLayoutBody-") }
+                let nodes = try children(group)
+                guard nodes.count <= remaining else { return nil }
+                remaining -= nodes.count
+                for node in nodes {
+                    switch try role(node) {
+                    case "AXGroup": next.append(node)
+                    case "AXTextArea":
+                        guard body, editor == nil, try classes(node).contains("ProseMirror") else { return nil }
+                        editor = node
+                    case "AXTextField", "AXComboBox", "AXWebArea": return nil
+                    default: break
+                    }
+                }
+            }
+            groups = next
+        }
+        return groups.isEmpty ? editor : nil
+    }
+}
+
+/// The user's clipboard could not be backed up for a paste (too large, unreadable, or access denied), so nothing was
+/// staged. Distinct from event or field failures: only this one means the clipboard must be left alone.
+struct DictationClipboardUnavailableError: Error {}
+
 @MainActor
 private final class NativeDictationDeliveryField: DictationDeliveryField {
-    let element: AXUIElement
-    init(_ element: AXUIElement) {
+    // The reference is assigned once. The adapter uses the reference on its serial AX queue and on the main actor.
+    nonisolated(unsafe) let element: AXUIElement
+    nonisolated init(_ element: AXUIElement) {
         self.element = element
         AXUIElementSetMessagingTimeout(element, 0.25)
     }
@@ -1353,6 +1600,127 @@ private final class NativeDictationDeliveryField: DictationDeliveryField {
 
 @MainActor
 private final class NativeDictationDeliveryAdapter: DictationDeliveryAdapter {
+    private nonisolated static let destinationQueue = DispatchQueue(label: "Keystorm.dictation-destination", qos: .userInitiated)
+
+    private func runOnDestinationQueue<Value: Sendable>(_ operation: @escaping @Sendable () throws -> Value) async throws -> Value {
+        try await withCheckedThrowingContinuation { continuation in
+            Self.destinationQueue.async { continuation.resume(with: Result(catching: operation)) }
+        }
+    }
+
+    func inspectStartField(in application: DictationDeliveryApplication) async throws -> (any DictationDeliveryField, DictationFieldMetadata) {
+        try await runOnDestinationQueue {
+            let field: any DictationDeliveryField
+            do {
+                field = try self.focusedField(in: application)
+            } catch {
+                if application.bundleIdentifier == "com.openai.codex" {
+                    try self.requestCodexWebAccessibility(in: application)
+                }
+                throw error
+            }
+            return (field, try self.metadata(for: field))
+        }
+    }
+
+    func matchesFocusedField(_ field: any DictationDeliveryField, in application: DictationDeliveryApplication) async -> Bool {
+        (try? await runOnDestinationQueue { self.sameField(field, try self.focusedField(in: application)) }) ?? false
+    }
+
+    func startSnapshot(of field: any DictationDeliveryField, maximumUTF16: Int) async throws -> DictationFieldSnapshot {
+        try await runOnDestinationQueue { try self.snapshot(of: field, maximumUTF16: maximumUTF16) }
+    }
+
+    func readSelectedTextRange(of field: any DictationDeliveryField) async -> NSRange? {
+        try? await runOnDestinationQueue { self.selectedTextRange(of: field) }
+    }
+
+    func startWebDocumentURLs(containing field: any DictationDeliveryField) async -> DictationWebDocumentLookup {
+        (try? await runOnDestinationQueue { self.webDocumentURLs(containing: field) }) ?? .unavailable
+    }
+
+    /// A cold Chromium window can return no focused element. Reading the application and web container
+    /// roles requests its accessibility tree. Follow only the single native container chain, never the
+    /// document. Only AXFocusedUIElement on a later poll can actually supply a destination.
+    private nonisolated func requestCodexWebAccessibility(in application: DictationDeliveryApplication) throws {
+        let app = applicationElement(application)
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(50))
+        _ = try attribute(kAXRoleAttribute, of: app)
+        let window = try attribute(kAXFocusedWindowAttribute, of: app)
+        guard CFGetTypeID(window) == AXUIElementGetTypeID() else { return }
+        var node = unsafeBitCast(window, to: AXUIElement.self)
+        for _ in 0..<12 {
+            var pid: pid_t = 0
+            guard ContinuousClock.now < deadline, AXUIElementGetPid(node, &pid) == .success,
+                  pid == application.processIdentifier else { return }
+            AXUIElementSetMessagingTimeout(node, 0.05)
+            let role = try attribute(kAXRoleAttribute, of: node) as? String
+            guard role == "AXWindow" || role == "AXGroup",
+                  let children = try attribute(kAXChildrenAttribute, of: node) as? [AXUIElement],
+                  let first = children.first, role == "AXWindow" || children.count == 1 else { return }
+            node = first
+        }
+    }
+
+    func requestCodexComposerFocus(in application: DictationDeliveryApplication, thread: any DictationDeliveryField,
+                                   websites: [String]) async -> (any DictationDeliveryField)? {
+        guard application.bundleIdentifier == "com.openai.codex", !Task.isCancelled else { return nil }
+        let candidate: NativeDictationDeliveryField? = try? await runOnDestinationQueue {
+            let root = try self.native(thread)
+            let deadline = ContinuousClock.now.advanced(by: .milliseconds(150))
+            func check(_ node: AXUIElement) throws {
+                var pid: pid_t = 0
+                guard ContinuousClock.now < deadline, AXUIElementGetPid(node, &pid) == .success,
+                      pid == application.processIdentifier else { throw DictationAXError.unavailable }
+                AXUIElementSetMessagingTimeout(node, 0.1)
+            }
+            let editor = try CodexComposer.locate(in: root, role: { node in
+                try check(node)
+                return try self.attribute(kAXRoleAttribute, of: node) as? String ?? ""
+            }, classes: { node in
+                try check(node)
+                return try self.optionalAttribute("AXDOMClassList", of: node) as? [String] ?? []
+            }, children: { node in
+                try check(node)
+                guard let nodes = try self.attribute(kAXChildrenAttribute, of: node) as? [AXUIElement] else {
+                    throw DictationAXError.unavailable
+                }
+                return nodes
+            })
+            guard let editor else { return nil }
+            let field = NativeDictationDeliveryField(editor)
+            let info = try self.metadata(for: field)
+            guard info.processIdentifier == application.processIdentifier, info.role == "AXTextArea",
+                  info.acceptsPasteFallback, self.isMarkedEditable(editor) else { return nil }
+            let documents = self.webDocumentURLs(containing: field)
+            guard CodexComposer.isAppDocument(documents) else { return nil }
+            if !websites.isEmpty {
+                guard DictationWebsiteExclusion.verdict(documents, blockedDomains: websites) == .allowed else { return nil }
+            }
+            return field
+        }
+        guard let candidate, !Task.isCancelled, frontmostApplication() == application else { return nil }
+        // This only requests focus. The normal capture must subsequently see this exact editor,
+        // recheck security, and obtain an unselected caret. Never write text here.
+        let requested = try? await runOnDestinationQueue {
+            let app = self.applicationElement(application)
+            guard (try self.attribute(kAXFrontmostAttribute, of: app) as? NSNumber)?.boolValue == true,
+                  self.sameField(thread, try self.focusedField(in: application)) else { return false }
+            return AXUIElementSetAttributeValue(candidate.element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
+        }
+        return requested == true ? candidate : nil
+    }
+
+    func enableManualAccessibilityForStart(in application: DictationDeliveryApplication) async -> Bool {
+        (try? await runOnDestinationQueue {
+            self.manualAccessibility(in: application) != true && self.setManualAccessibility(true, in: application)
+        }) ?? false
+    }
+
+    func restoreManualAccessibility(in application: DictationDeliveryApplication) {
+        Self.destinationQueue.async { _ = self.setManualAccessibility(false, in: application) }
+    }
+
     var isTrusted: Bool { AXIsProcessTrusted() }
 
     func requestPermission() {
@@ -1365,13 +1733,18 @@ private final class NativeDictationDeliveryAdapter: DictationDeliveryAdapter {
         NSWorkspace.shared.open(url)
     }
 
+    func secureKeyboardEntryHeld(by processIdentifier: Int32) -> Bool {
+        DictationFieldMetadata.secureEventInputOwnedBy(processIdentifier, isEnabled: IsSecureEventInputEnabled(),
+                                                       holder: DictationFieldMetadata.secureEventInputHolder())
+    }
+
     func frontmostApplication() -> DictationDeliveryApplication? {
         guard let app = NSWorkspace.shared.frontmostApplication, let identifier = app.bundleIdentifier else { return nil }
         return DictationDeliveryApplication(processIdentifier: app.processIdentifier,
             bundleIdentifier: identifier, name: app.localizedName ?? identifier)
     }
 
-    func focusedField(in application: DictationDeliveryApplication) throws -> any DictationDeliveryField {
+    nonisolated func focusedField(in application: DictationDeliveryApplication) throws -> any DictationDeliveryField {
         let app = AXUIElementCreateApplication(application.processIdentifier)
         AXUIElementSetMessagingTimeout(app, 0.25)
         let value = try attribute(kAXFocusedUIElementAttribute, of: app)
@@ -1379,12 +1752,12 @@ private final class NativeDictationDeliveryAdapter: DictationDeliveryAdapter {
         return NativeDictationDeliveryField(unsafeBitCast(value, to: AXUIElement.self))
     }
 
-    func sameField(_ lhs: any DictationDeliveryField, _ rhs: any DictationDeliveryField) -> Bool {
+    nonisolated func sameField(_ lhs: any DictationDeliveryField, _ rhs: any DictationDeliveryField) -> Bool {
         guard let a = lhs as? NativeDictationDeliveryField, let b = rhs as? NativeDictationDeliveryField else { return false }
         return CFEqual(a.element, b.element)
     }
 
-    func metadata(for field: any DictationDeliveryField) throws -> DictationFieldMetadata {
+    nonisolated func metadata(for field: any DictationDeliveryField) throws -> DictationFieldMetadata {
         let element = try native(field)
         var pid: pid_t = 0
         guard AXUIElementGetPid(element, &pid) == .success else { throw DictationAXError.unavailable }
@@ -1406,7 +1779,8 @@ private final class NativeDictationDeliveryAdapter: DictationDeliveryAdapter {
         let sensitivity = DictationFieldMetadata(processIdentifier: pid, role: role, subrole: subrole,
             isEnabled: false, isProtected: protected, selectedTextIsSettable: false,
             hasSecureLabel: DictationFieldMetadata.isSecureLabel(labels + [placeholder].compactMap { $0 }),
-            secureEventInput: IsSecureEventInputEnabled())
+            secureEventInput: DictationFieldMetadata.secureEventInputOwnedBy(pid, isEnabled: IsSecureEventInputEnabled(),
+                holder: DictationFieldMetadata.secureEventInputHolder()))
         // Do not even query insertion capabilities for secure elements.
         if sensitivity.isSecure { return sensitivity }
         var enabledValue: CFTypeRef?
@@ -1438,11 +1812,11 @@ private final class NativeDictationDeliveryAdapter: DictationDeliveryAdapter {
 
     /// The deepest ancestor chain the editor heuristic walks. Shorter than the website-exclusion walk: it is a
     /// hint, and an editor deeper than this simply stays Copy-only.
-    private static let maximumEditorAncestry = 48
+    private nonisolated static let maximumEditorAncestry = 48
 
     /// AXEditable is true, or the element reports an editable ancestor (Chromium and WebKit expose
     /// AXEditableAncestor and AXHighestEditableAncestor for contenteditable regions). Markers only, never text.
-    private func isMarkedEditable(_ element: AXUIElement) -> Bool {
+    private nonisolated func isMarkedEditable(_ element: AXUIElement) -> Bool {
         if let editable = (try? optionalAttribute("AXEditable", of: element)) as? NSNumber, editable.boolValue { return true }
         for name in ["AXEditableAncestor", "AXHighestEditableAncestor"] {
             if let value = try? optionalAttribute(name, of: element), CFGetTypeID(value) == AXUIElementGetTypeID() { return true }
@@ -1451,7 +1825,7 @@ private final class NativeDictationDeliveryAdapter: DictationDeliveryAdapter {
     }
 
     /// Walks AXParent looking for an AXWebArea. Roles only; the first error ends the walk as "not inside".
-    private func isInsideWebArea(_ field: AXUIElement) -> Bool {
+    private nonisolated func isInsideWebArea(_ field: AXUIElement) -> Bool {
         var element = field
         for _ in 0..<Self.maximumEditorAncestry {
             var parentValue: CFTypeRef?
@@ -1469,7 +1843,7 @@ private final class NativeDictationDeliveryAdapter: DictationDeliveryAdapter {
 
     /// xterm.js marks its hidden input with a DOM class (Chromium and Electron expose `AXDOMClassList`) and
     /// labels it "Terminal input" (the aria-label becomes `AXDescription`). Metadata only, never AXValue.
-    private func isTerminalInput(_ element: AXUIElement, labels: [String]) -> Bool {
+    private nonisolated func isTerminalInput(_ element: AXUIElement, labels: [String]) -> Bool {
         let classes = ((try? attribute("AXDOMClassList", of: element)) as? [Any])?.compactMap { $0 as? String } ?? []
         if DictationFieldMetadata.isTerminalInput(domClassList: classes, labels: []) { return true }
         return DictationFieldMetadata.isTerminalInput(domClassList: [], labels: labels)
@@ -1477,11 +1851,11 @@ private final class NativeDictationDeliveryAdapter: DictationDeliveryAdapter {
 
     /// The deepest element chain this walks. Each step is one bounded Accessibility call, and the first error
     /// (including a 0.25 s messaging timeout) ends the walk as unavailable.
-    private static let maximumWebAncestry = 256
+    private nonisolated static let maximumWebAncestry = 256
 
     /// Walks AXParent from the field to the application, collecting each AXWebArea's AXURL on the way.
     /// Reads roles and document addresses only; never AXValue, selection or any text.
-    func webDocumentURLs(containing field: any DictationDeliveryField) -> DictationWebDocumentLookup {
+    nonisolated func webDocumentURLs(containing field: any DictationDeliveryField) -> DictationWebDocumentLookup {
         guard var element = try? native(field) else { return .unavailable }
         var documents: [URL?] = []
         for _ in 0..<Self.maximumWebAncestry {
@@ -1505,53 +1879,49 @@ private final class NativeDictationDeliveryAdapter: DictationDeliveryAdapter {
         return .unavailable
     }
 
-    private func documentURL(of webArea: AXUIElement) -> URL? {
+    private nonisolated func documentURL(of webArea: AXUIElement) -> URL? {
         guard let value = try? attribute("AXURL", of: webArea) else { return nil }
         if let url = value as? URL { return url }
         return (value as? String).flatMap { URL(string: $0) }
     }
 
     /// nil when the attribute is absent; throws when its state is unknown.
-    private func optionalAttribute(_ name: String, of element: AXUIElement) throws -> CFTypeRef? {
+    private nonisolated func optionalAttribute(_ name: String, of element: AXUIElement) throws -> CFTypeRef? {
         var value: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(element, name as CFString, &value)
         guard DictationFieldMetadata.optionalAttributeIsKnown(status: status) else { throw DictationAXError.unavailable }
         return status == .success ? value : nil
     }
 
-    func manualAccessibility(in application: DictationDeliveryApplication) -> Bool? {
+    nonisolated func manualAccessibility(in application: DictationDeliveryApplication) -> Bool? {
         ((try? attribute("AXManualAccessibility", of: applicationElement(application))) as? NSNumber)?.boolValue
     }
 
-    func setManualAccessibility(_ enabled: Bool, in application: DictationDeliveryApplication) -> Bool {
+    nonisolated func setManualAccessibility(_ enabled: Bool, in application: DictationDeliveryApplication) -> Bool {
         // Chromium and Electron build their tree on request. Failure is expected for other apps.
         AXUIElementSetAttributeValue(applicationElement(application), "AXManualAccessibility" as CFString,
                                      enabled ? kCFBooleanTrue : kCFBooleanFalse) == .success
     }
 
-    private func applicationElement(_ application: DictationDeliveryApplication) -> AXUIElement {
+    private nonisolated func applicationElement(_ application: DictationDeliveryApplication) -> AXUIElement {
         let app = AXUIElementCreateApplication(application.processIdentifier)
         AXUIElementSetMessagingTimeout(app, 0.25)
         return app
     }
 
-    func selectedTextRange(of field: any DictationDeliveryField) -> NSRange? {
+    nonisolated func selectedTextRange(of field: any DictationDeliveryField) -> NSRange? {
         guard let element = try? native(field) else { return nil }
         return try? selection(of: element)
     }
 
     var canPostPasteEvents: Bool { CGPreflightPostEventAccess() }
 
-    func prepareFallbackPaste(_ text: String, processIdentifier: Int32) throws -> any DictationPasteOperation {
-        guard CGPreflightPostEventAccess(),
-              let operation = NativeDictationPasteOperation(text: text, processIdentifier: processIdentifier,
-                                                            providesTextLazily: true) else {
-            throw DictationAXError.unsupported
-        }
-        return operation
+    func prepareFallbackPaste(_ text: String, processIdentifier: Int32) async throws -> any DictationPasteOperation {
+        guard CGPreflightPostEventAccess() else { throw DictationAXError.unsupported }
+        return try await NativeDictationPasteOperation(text: text, processIdentifier: processIdentifier, providesTextLazily: true)
     }
 
-    func snapshot(of field: any DictationDeliveryField, maximumUTF16: Int) throws -> DictationFieldSnapshot {
+    nonisolated func snapshot(of field: any DictationDeliveryField, maximumUTF16: Int) throws -> DictationFieldSnapshot {
         let element = try native(field)
         let beforeSelection = try selection(of: element)
         let count = try characterCount(of: element, maximum: maximumUTF16)
@@ -1626,27 +1996,25 @@ private final class NativeDictationDeliveryAdapter: DictationDeliveryAdapter {
         return observation
     }
 
-    func preparePaste(_ text: String, in field: any DictationDeliveryField, processIdentifier: Int32) throws -> any DictationPasteOperation {
+    func preparePaste(_ text: String, in field: any DictationDeliveryField, processIdentifier: Int32) async throws -> any DictationPasteOperation {
         _ = try native(field)
-        guard CGPreflightPostEventAccess(), let operation = NativeDictationPasteOperation(text: text, processIdentifier: processIdentifier) else {
-            throw DictationAXError.unsupported
-        }
-        return operation
+        guard CGPreflightPostEventAccess() else { throw DictationAXError.unsupported }
+        return try await NativeDictationPasteOperation(text: text, processIdentifier: processIdentifier)
     }
 
-    private func native(_ field: any DictationDeliveryField) throws -> AXUIElement {
+    private nonisolated func native(_ field: any DictationDeliveryField) throws -> AXUIElement {
         guard let native = field as? NativeDictationDeliveryField else { throw DictationAXError.unsupported }
         return native.element
     }
 
-    private func attribute(_ name: String, of element: AXUIElement) throws -> CFTypeRef {
+    private nonisolated func attribute(_ name: String, of element: AXUIElement) throws -> CFTypeRef {
         var result: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success,
               let result else { throw DictationAXError.unavailable }
         return result
     }
 
-    private func characterCount(of element: AXUIElement, maximum: Int) throws -> Int {
+    private nonisolated func characterCount(of element: AXUIElement, maximum: Int) throws -> Int {
         guard let number = try attribute(kAXNumberOfCharactersAttribute, of: element) as? NSNumber else {
             throw DictationAXError.unavailable
         }
@@ -1655,7 +2023,7 @@ private final class NativeDictationDeliveryAdapter: DictationDeliveryAdapter {
         return count
     }
 
-    private func selection(of element: AXUIElement) throws -> NSRange {
+    private nonisolated func selection(of element: AXUIElement) throws -> NSRange {
         let value = try attribute(kAXSelectedTextRangeAttribute, of: element)
         guard CFGetTypeID(value) == AXValueGetTypeID() else { throw DictationAXError.unavailable }
         let rangeValue = unsafeBitCast(value, to: AXValue.self)
@@ -1765,7 +2133,14 @@ private final class NativeDictationFieldObservation: ExternalCorrectionCancellat
 /// Backs up every advertised representation, or refuses to stage anything. No lossy string-only restoration.
 @MainActor
 final class DictationClipboardLease {
-    static let maximumBackupBytes = 8 * 1_024 * 1_024
+    /// A Retina screenshot can carry PNG and TIFF copies well past 8 MB. The backup lives only for the paste.
+    nonisolated static let maximumBackupBytes = 64 * 1_024 * 1_024
+    private nonisolated static let backupQueue = DispatchQueue(label: "Keystorm.clipboard-backup", qos: .userInitiated)
+    struct Backup: Sendable {
+        fileprivate let name: NSPasteboard.Name
+        fileprivate let changeCount: Int
+        fileprivate let items: [[NSPasteboard.PasteboardType: Data]]
+    }
     private static let markerType = NSPasteboard.PasteboardType("dev.mitternacht.Keystorm.dictation.clipboard-lease")
     /// macOS treats these hints as advisory; destination and system clipboard behavior remain outside our control.
     private static let hintTypes = ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType",
@@ -1797,23 +2172,33 @@ final class DictationClipboardLease {
         pasteboard.changeCount == stagedChangeCount && pasteboard.data(forType: Self.markerType) == marker
     }
 
-    /// True once the staged text was requested after `armReadEvidence()`. Reads before arming
-    /// (for example by a clipboard manager) never count. Always false for an eagerly staged lease.
-    var stagedTextWasRead: Bool { textProvider?.wasReadWhileArmed ?? false }
-
-    /// Call immediately before posting the paste event.
-    func armReadEvidence() { textProvider?.arm() }
+    /// AppKit can cache text requested by an early reader and serve it to the destination later.
+    /// A callback records materialization without identifying the reader. Eager leases have no callback.
+    var stagedTextWasMaterialized: Bool { textProvider?.wasMaterialized ?? false }
 
     /// `providesTextLazily` keeps the marker and clipboard hints eager but supplies the `.string`
-    /// representation on request, which makes a destination's read observable.
+    /// representation on request, which makes materialization observable.
     /// `accessBehavior` overrides the pasteboard's own privacy setting for tests; nil reads the pasteboard.
-    init?(text: String, pasteboard: NSPasteboard = .general, providesTextLazily: Bool = false,
-          accessBehavior: NSPasteboard.AccessBehavior? = nil) {
+    convenience init?(text: String, pasteboard: NSPasteboard = .general, providesTextLazily: Bool = false,
+                      accessBehavior: NSPasteboard.AccessBehavior? = nil) {
+        guard let backup = Self.readBackup(of: pasteboard, accessBehavior: accessBehavior) else { return nil }
+        self.init(text: text, pasteboard: pasteboard, providesTextLazily: providesTextLazily,
+                  backup: backup, accessBehavior: accessBehavior)
+    }
+
+    static func backupInBackground(of pasteboard: NSPasteboard) async -> Backup? {
+        let name = pasteboard.name
+        return await withCheckedContinuation { continuation in
+            backupQueue.async {
+                continuation.resume(returning: readBackup(of: NSPasteboard(name: name)))
+            }
+        }
+    }
+
+    private nonisolated static func readBackup(of pasteboard: NSPasteboard,
+                                               accessBehavior: NSPasteboard.AccessBehavior? = nil) -> Backup? {
         // Checked before any read or write: no backup means no staging, never a lossy restoration.
         guard Self.canBackUp(accessBehavior: accessBehavior ?? pasteboard.accessBehavior) else { return nil }
-        self.pasteboard = pasteboard
-        self.text = text
-        textProvider = providesTextLazily ? DictationClipboardTextProvider(text: text) : nil
         let originalChangeCount = pasteboard.changeCount
         var saved: [[NSPasteboard.PasteboardType: Data]] = []
         var totalBytes = 0
@@ -1830,8 +2215,18 @@ final class DictationClipboardLease {
             saved.append(representations)
         }
         guard pasteboard.changeCount == originalChangeCount else { return nil }
-        original = saved
-        guard let item = Self.stagedItem(text: text, provider: textProvider, marker: marker) else { return nil }
+        return Backup(name: pasteboard.name, changeCount: originalChangeCount, items: saved)
+    }
+
+    init?(text: String, pasteboard: NSPasteboard, providesTextLazily: Bool = false, backup: Backup,
+          accessBehavior: NSPasteboard.AccessBehavior? = nil) {
+        self.pasteboard = pasteboard
+        self.text = text
+        textProvider = providesTextLazily ? DictationClipboardTextProvider(text: text) : nil
+        original = backup.items
+        guard let item = Self.stagedItem(text: text, provider: textProvider, marker: marker),
+              backup.name == pasteboard.name, Self.canBackUp(accessBehavior: accessBehavior ?? pasteboard.accessBehavior),
+              pasteboard.changeCount == backup.changeCount else { return nil }
         let cleared = pasteboard.clearContents()
         guard pasteboard.changeCount == cleared else { return nil }
         guard pasteboard.writeObjects([item]) else {
@@ -1900,27 +2295,20 @@ final class DictationClipboardLease {
 }
 
 /// Supplies the staged `.string` on request. Pasteboard callbacks are nonisolated and may arrive
-/// on any thread, so the only shared state is a lock-protected pair of flags.
+/// on any thread, so the materialization flag is lock-protected.
 final class DictationClipboardTextProvider: NSObject, NSPasteboardItemDataProvider, @unchecked Sendable {
-    private struct State {
-        var armed = false
-        var readWhileArmed = false
-    }
     private let text: String
-    private let state = Mutex(State())
+    private let materialized = Mutex(false)
 
     init(text: String) {
         self.text = text
     }
 
-    func arm() { state.withLock { $0.armed = true } }
-
-    var wasReadWhileArmed: Bool { state.withLock { $0.readWhileArmed } }
+    var wasMaterialized: Bool { materialized.withLock { $0 } }
 
     func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
-        guard type == .string else { return }
-        item.setString(text, forType: .string)
-        state.withLock { if $0.armed { $0.readWhileArmed = true } }
+        guard type == .string, item.setString(text, forType: .string) else { return }
+        materialized.withLock { $0 = true }
     }
 }
 
@@ -1932,13 +2320,23 @@ private final class NativeDictationPasteOperation: DictationPasteOperation {
     private let lease: DictationClipboardLease
     private var performed = false
 
-    init?(text: String, processIdentifier: Int32, providesTextLazily: Bool = false) {
+    init(text: String, processIdentifier: Int32, providesTextLazily: Bool = false) async throws {
+        let pasteboard = NSPasteboard.general
+        guard let backup = await DictationClipboardLease.backupInBackground(of: pasteboard) else {
+            throw DictationClipboardUnavailableError()
+        }
+        try Task.checkCancellation()
         // Resolved once per paste, on the main actor: Text Input Sources must not be queried off the main thread.
         let pasteKey = DictationPasteKeyCode.current()
         guard let source = CGEventSource(stateID: .privateState),
               let down = CGEvent(keyboardEventSource: source, virtualKey: pasteKey, keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: pasteKey, keyDown: false),
-              let lease = DictationClipboardLease(text: text, providesTextLazily: providesTextLazily) else { return nil }
+              let up = CGEvent(keyboardEventSource: source, virtualKey: pasteKey, keyDown: false) else {
+            throw DictationAXError.unsupported
+        }
+        guard let lease = DictationClipboardLease(text: text, pasteboard: pasteboard, providesTextLazily: providesTextLazily,
+                                                  backup: backup) else {
+            throw DictationClipboardUnavailableError()
+        }
         source.localEventsSuppressionInterval = 0
         self.processIdentifier = processIdentifier
         self.down = down
@@ -1951,7 +2349,6 @@ private final class NativeDictationPasteOperation: DictationPasteOperation {
     func perform() -> Bool {
         guard !performed, lease.isOwned, CGPreflightPostEventAccess() else { return false }
         performed = true
-        lease.armReadEvidence()
         down.postToPid(processIdentifier)
         up.postToPid(processIdentifier)
         return true
@@ -1961,7 +2358,9 @@ private final class NativeDictationPasteOperation: DictationPasteOperation {
 
     func leaveStagedTextOnPasteboard() -> Bool { lease.leaveStagedTextOnPasteboard() }
 
-    var stagedTextWasRead: Bool { lease.stagedTextWasRead }
+    var ownsStagedText: Bool { lease.isOwned }
+
+    var stagedTextWasMaterialized: Bool { lease.stagedTextWasMaterialized }
 }
 
 /// The virtual key that types "v" with Command held in the current keyboard layout, so the one synthetic

@@ -200,7 +200,8 @@ struct DictationTransformRuntimeTests {
                 }
             }
             await client.releaseText()
-            #expect(await client.memorySnapshot()["workerPID"] == 0)
+            // Only the text model leaves; the worker stays for its small speech model.
+            #expect(await client.memorySnapshot()["textModelLoaded", default: 1] == 0)
             let report = DictationTransformSmokeReport(
                 purpose: "Installed-model compatibility and targeted fidelity checks; semantic and latency qualification remain separate.",
                 configuration: config, cases: results, memory: memory)

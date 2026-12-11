@@ -60,7 +60,7 @@ struct ExternalCorrectionNativeTests {
         let editor = try #require(ownEditor, "The nonce-marked fixture did not become the focused TextEdit field.")
         try setCaret(prefix.utf16.count, in: editor)
         let target: DictationCapturedTarget
-        switch service.captureTarget() {
+        switch await service.captureTarget() {
         case .ready(let captured): target = captured
         case .unavailable(let failure):
             Issue.record("The native fixture could not be captured: \(failure.message)")

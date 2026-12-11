@@ -53,7 +53,8 @@ struct WorkspaceCancellationTests {
     }
 
     private func waitUntil(_ condition: () -> Bool) async {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+        // Generous: under a full parallel suite, cancellation can take well over a second to reach the work.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while !condition() && ContinuousClock.now < deadline { await Task.yield() }
     }
 }

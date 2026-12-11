@@ -12,11 +12,11 @@ struct DeliverySafetyTests {
 
     @Test("A field whose role says text field but carries any secure hint is refused at Start, before text or selection is read",
           arguments: DeliverySafetyPath.allCases, DeliverySafetySecureHint.allCases)
-    func secureHintIsRefusedAtStart(_ path: DeliverySafetyPath, _ hint: DeliverySafetySecureHint) throws {
+    func secureHintIsRefusedAtStart(_ path: DeliverySafetyPath, _ hint: DeliverySafetySecureHint) async throws {
         let adapter = DeliverySafetyAdapter(path)
         hint.apply(to: &adapter.fieldMetadata)
         #expect(adapter.fieldMetadata.isSecure)
-        let capture = DeliverySafetyAdapter.service(adapter)
+        let capture = await DeliverySafetyAdapter.service(adapter)
             .captureForStart(contextSettings: .init(mode: .nearbyText), pasteIntoOtherApps: true)
         let failure = try #require(deliverySafetyFailure(capture.target), "A secure hint must refuse the destination.")
         #expect(failure == hint.expectedFailure)
@@ -29,12 +29,12 @@ struct DeliverySafetyTests {
 
     @Test("Each role a text-entry element may report is refused once its subrole says secure text field",
           arguments: ["AXTextField", "AXTextArea", "AXComboBox"])
-    func secureSubroleOnAnyTextRole(_ role: String) throws {
+    func secureSubroleOnAnyTextRole(_ role: String) async throws {
         for path in DeliverySafetyPath.allCases {
             let adapter = DeliverySafetyAdapter(path)
             adapter.fieldMetadata.role = role
             adapter.fieldMetadata.subrole = "AXSecureTextField"
-            let failure = try #require(deliverySafetyFailure(DeliverySafetyAdapter.service(adapter)
+            let failure = try #require(deliverySafetyFailure(await DeliverySafetyAdapter.service(adapter)
                 .captureTarget(pasteIntoOtherApps: true)))
             #expect(failure == .secureField)
             #expect(adapter.snapshotReads == 0)
@@ -47,7 +47,7 @@ struct DeliverySafetyTests {
     func fieldTurningSecureIsNotWritten(_ path: DeliverySafetyPath, _ hint: DeliverySafetySecureHint) async throws {
         let adapter = DeliverySafetyAdapter(path)
         let service = DeliverySafetyAdapter.service(adapter)
-        let target = try adapter.readyTarget(service)
+        let target = try await adapter.readyTarget(service)
         hint.apply(to: &adapter.fieldMetadata)
         let receipt = await service.deliver("Grüße aus München", to: target, deliveryID: UUID())
         #expect(receipt.outcome == .targetChanged)
@@ -67,6 +67,77 @@ struct DeliverySafetyTests {
         #expect(coordinator.message == DictationCaptureFailure.secureInput.message)
         #expect(backend.beginModes.isEmpty)
         #expect(adapter.selectionReads == 0)
+        // Secure keyboard entry is known from the app in front, so the microphone never turned on.
+        #expect(!backend.microphoneCalls.contains("arm"))
+    }
+
+    @Test func `A start press that was a key chord is cancelled and its dictation deleted`() async {
+        let adapter = DeliverySafetyAdapter(.pasteFallback)
+        let backend = DeliverySafetyBackend()
+        let coordinator = DictationCoordinator(backend: backend, delivery: DeliverySafetyAdapter.service(adapter))
+        coordinator.toggle()
+        await coordinator.waitUntilSettled()
+        #expect(coordinator.state == .recording)
+        coordinator.discardAccidentalStart()
+        await coordinator.waitUntilSettled()
+        #expect(coordinator.state == .idle)
+        #expect(backend.discarded == [backend.handle.sessionID])
+        #expect(backend.deliveries.isEmpty)
+        #expect(!coordinator.wantsRecordingHUD)
+        // One microphone only: the start's own one, never a second open after the cancel.
+        #expect(backend.microphoneCalls.filter { $0 == "arm" }.count == 1)
+        #expect(backend.microphoneCalls.last == "disarm")
+    }
+
+    @Test func `A paused accidental take is discarded too, and a failed delete says so`() async {
+        let adapter = DeliverySafetyAdapter(.pasteFallback)
+        let backend = DeliverySafetyBackend()
+        backend.discardSucceeds = false
+        let coordinator = DictationCoordinator(backend: backend, delivery: DeliverySafetyAdapter.service(adapter))
+        coordinator.toggle()
+        await coordinator.waitUntilSettled()
+        coordinator.pauseResume()
+        await coordinator.waitUntilSettled()
+        #expect(coordinator.state == .paused)
+        coordinator.discardAccidentalStart()
+        await coordinator.waitUntilSettled()
+        #expect(backend.discarded == [backend.handle.sessionID])
+        #expect(coordinator.state == .idle)
+        #expect(coordinator.message.contains("could not be removed from History"))
+    }
+
+    @Test func `Start can record again while the accidental take deletion waits`() async {
+        let adapter = DeliverySafetyAdapter(.pasteFallback)
+        let backend = DeliverySafetyBackend()
+        backend.discardSucceeds = false
+        let coordinator = DictationCoordinator(backend: backend, delivery: DeliverySafetyAdapter.service(adapter))
+        coordinator.toggle()
+        await coordinator.waitUntilSettled()
+        let (entered, signalEntered) = AsyncStream<Void>.makeStream()
+        let (resume, signalResume) = AsyncStream<Void>.makeStream()
+        let (completed, signalCompleted) = AsyncStream<Void>.makeStream()
+        backend.beforeDiscardCompletes = {
+            signalEntered.yield(())
+            for await _ in resume { break }
+            signalCompleted.yield(())
+        }
+        coordinator.discardAccidentalStart()
+        var deletion = entered.makeAsyncIterator()
+        _ = await deletion.next()
+        #expect(coordinator.state == .idle)
+        #expect(coordinator.handle == nil)
+        #expect(!coordinator.reservesCapture)
+
+        coordinator.toggle()
+        #expect(coordinator.state == .starting)
+        if coordinator.state == .starting { await coordinator.waitUntilSettled() }
+        #expect(coordinator.state == .recording)
+        #expect(backend.beginModes.count == 2)
+        signalResume.yield(())
+        signalResume.finish()
+        var completion = completed.makeAsyncIterator()
+        _ = await completion.next()
+        #expect(!coordinator.message.contains("could not be removed from History"))
     }
 
     // MARK: (b) Excluded apps
@@ -79,12 +150,12 @@ struct DeliverySafetyTests {
             DeliverySafetyExclusion(bundle: "com.apple.TextEdit", userBlocked: true),
             DeliverySafetyExclusion(bundle: "com.apple.Terminal", userBlocked: true)
           ])
-    func excludedAppRefusedAtStart(_ exclusion: DeliverySafetyExclusion) throws {
+    func excludedAppRefusedAtStart(_ exclusion: DeliverySafetyExclusion) async throws {
         let adapter = DeliverySafetyAdapter(.pasteFallback)
         adapter.app.bundleIdentifier = exclusion.bundle
         adapter.isTrusted = false
         let exclusions = DictationUserExclusions(applications: exclusion.userBlocked ? [exclusion.bundle] : [])
-        let capture = DeliverySafetyAdapter.service(adapter).captureForStart(contextSettings: .init(mode: .nearbyText),
+        let capture = await DeliverySafetyAdapter.service(adapter).captureForStart(contextSettings: .init(mode: .nearbyText),
             pasteIntoOtherApps: true, exclusions: exclusions)
         let failure = try #require(deliverySafetyFailure(capture.target))
         #expect(failure == .excludedApplication)
@@ -97,10 +168,10 @@ struct DeliverySafetyTests {
     }
 
     @Test("Without the user's block, the same app is an ordinary destination")
-    func unblockedAppIsCaptured() throws {
+    func unblockedAppIsCaptured() async throws {
         let adapter = DeliverySafetyAdapter(.pasteFallback)
         adapter.app.bundleIdentifier = "com.example.Vault"
-        let target = try adapter.readyTarget(DeliverySafetyAdapter.service(adapter))
+        let target = try await adapter.readyTarget(DeliverySafetyAdapter.service(adapter))
         #expect(target.descriptor.bundleIdentifier == "com.example.Vault")
     }
 
@@ -112,7 +183,7 @@ struct DeliverySafetyTests {
     func focusMovedIntoExcludedAppAtFinish(_ path: DeliverySafetyPath, _ exclusion: DeliverySafetyExclusion) async throws {
         let adapter = DeliverySafetyAdapter(path)
         let service = DeliverySafetyAdapter.service(adapter)
-        let target = try adapter.readyTarget(service)
+        let target = try await adapter.readyTarget(service)
         let focusRequests = adapter.focusRequests.count
         let metadataReads = adapter.metadataReads
         adapter.app = DictationDeliveryApplication(processIdentifier: 501, bundleIdentifier: exclusion.bundle, name: "Vault")
@@ -138,7 +209,7 @@ struct DeliverySafetyTests {
     func destinationBlockedDuringRecording(_ path: DeliverySafetyPath) async throws {
         let adapter = DeliverySafetyAdapter(path)
         let service = DeliverySafetyAdapter.service(adapter)
-        let target = try adapter.readyTarget(service)
+        let target = try await adapter.readyTarget(service)
         let focusRequests = adapter.focusRequests.count
         let exclusions = DictationUserExclusions(applications: [adapter.app.bundleIdentifier])
         let receipt = await service.deliver("Hallo", to: target, deliveryID: UUID(), exclusions: exclusions)
@@ -165,6 +236,8 @@ struct DeliverySafetyTests {
         #expect(backend.beginModes.isEmpty)
         #expect(adapter.focusRequests.isEmpty)
         #expect(backend.deliveries.isEmpty)
+        // A blocked app never gets the microphone indicator.
+        #expect(!backend.microphoneCalls.contains("arm"))
     }
 
     @Test("Finish in the coordinator: blocking the destination or moving focus into an excluded app saves a refusal, never a write",
@@ -251,7 +324,7 @@ struct DeliverySafetyTests {
     private func expectMoveRefused(_ move: DeliverySafetyMove, path: DeliverySafetyPath) async throws {
         let adapter = DeliverySafetyAdapter(path)
         let service = DeliverySafetyAdapter.service(adapter)
-        let target = try adapter.readyTarget(service)
+        let target = try await adapter.readyTarget(service)
         move.apply(to: adapter)
         let textBeforeFinish = adapter.state.text
         let id = UUID()
@@ -273,7 +346,7 @@ struct DeliverySafetyTests {
     func returnToSameFieldDeliversOnce(_ path: DeliverySafetyPath) async throws {
         let adapter = DeliverySafetyAdapter(path)
         let service = DeliverySafetyAdapter.service(adapter)
-        let target = try adapter.readyTarget(service)
+        let target = try await adapter.readyTarget(service)
         adapter.app = DictationDeliveryApplication(processIdentifier: 78, bundleIdentifier: "com.apple.Safari", name: "Safari")
         adapter.app = adapter.capturedApp
         let receipt = await service.deliver("Hallo", to: target, deliveryID: UUID())
@@ -287,7 +360,7 @@ struct DeliverySafetyTests {
     func moveDuringStagingIsNotPasted(_ move: DeliverySafetyMove) async throws {
         let adapter = DeliverySafetyAdapter(.pasteFallback)
         let service = DeliverySafetyAdapter.service(adapter)
-        let target = try adapter.readyTarget(service)
+        let target = try await adapter.readyTarget(service)
         adapter.onPrepare = { move.apply(to: adapter) }
         let receipt = await service.deliver("Hallo", to: target, deliveryID: UUID())
         #expect(receipt.outcome == .targetChanged)
@@ -301,12 +374,11 @@ struct DeliverySafetyTests {
     func moveAfterWriteNeverWritesAgain(_ path: DeliverySafetyPath) async throws {
         let adapter = DeliverySafetyAdapter(path)
         let service = DeliverySafetyAdapter.service(adapter)
-        let target = try adapter.readyTarget(service)
+        let target = try await adapter.readyTarget(service)
         adapter.onWrite = { DeliverySafetyMove.appSwitched.apply(to: adapter) }
         let receipt = await service.deliver("Hallo", to: target, deliveryID: UUID())
         #expect(adapter.writes == 1)
-        // TextEdit cannot confirm the write once focus left, so it stays uncertain; the paste was already read.
-        #expect(receipt.outcome == (path == .qualified ? .uncertain : .pasted))
+        #expect(receipt.outcome == .uncertain)
         adapter.restore()
         #expect(await service.deliver("Hallo", to: target, deliveryID: UUID()).outcome == .failed)
         #expect(adapter.writes == 1)
@@ -317,7 +389,7 @@ struct DeliverySafetyTests {
         let adapter = DeliverySafetyAdapter(path)
         adapter.readsOnPerform = false
         let service = DeliverySafetyAdapter.service(adapter)
-        let target = try adapter.readyTarget(service)
+        let target = try await adapter.readyTarget(service)
         async let first = service.deliver("Hallo", to: target, deliveryID: UUID())
         async let second = service.deliver("Hallo", to: target, deliveryID: UUID())
         let outcomes = await [first.outcome, second.outcome]
@@ -421,6 +493,8 @@ enum DeliverySafetyError: Error { case unavailable, notReady }
 /// request addressed, so tests can prove an excluded app was never touched.
 @MainActor
 final class DeliverySafetyAdapter: DictationDeliveryAdapter {
+    /// Like the login session: the focused field's secure keyboard entry is held by the app in front.
+    func secureKeyboardEntryHeld(by processIdentifier: Int32) -> Bool { fieldMetadata.secureEventInput }
     static let initialText = "Before  after"
     let path: DeliverySafetyPath
     let capturedApp: DictationDeliveryApplication
@@ -500,8 +574,8 @@ final class DeliverySafetyAdapter: DictationDeliveryAdapter {
     }
 
     func readyTarget(_ service: DictationDeliveryService,
-                     exclusions: DictationUserExclusions = .empty) throws -> DictationCapturedTarget {
-        guard case .ready(let target) = service.captureTarget(pasteIntoOtherApps: true, exclusions: exclusions) else {
+                     exclusions: DictationUserExclusions = .empty) async throws -> DictationCapturedTarget {
+        guard case .ready(let target) = await service.captureTarget(pasteIntoOtherApps: true, exclusions: exclusions) else {
             throw DeliverySafetyError.notReady
         }
         return target
@@ -538,7 +612,13 @@ final class DeliverySafetyAdapter: DictationDeliveryAdapter {
     }
     func prepareFallbackPaste(_ text: String, processIdentifier: Int32) throws -> any DictationPasteOperation {
         fallbackPreparations += 1
-        let operation = DeliverySafetyPasteOperation(readsOnPerform: readsOnPerform, onPerform: onWrite)
+        let operation = DeliverySafetyPasteOperation(readsOnPerform: readsOnPerform) { [weak self] in
+            guard let self else { return }
+            if self.readsOnPerform, let selection = self.selection {
+                self.selection = NSRange(location: selection.location + text.utf16.count, length: 0)
+            }
+            self.onWrite?()
+        }
         pasteOperation = operation
         onPrepare?()
         return operation
@@ -556,7 +636,8 @@ final class DeliverySafetyPasteOperation: DictationPasteOperation {
     private(set) var performCount = 0
     private(set) var restoreCount = 0
     private(set) var leaveCount = 0
-    private(set) var stagedTextWasRead = false
+    private(set) var stagedTextWasMaterialized = false
+    let ownsStagedText = true
 
     init(readsOnPerform: Bool, onPerform: (() -> Void)?) {
         self.readsOnPerform = readsOnPerform
@@ -566,7 +647,7 @@ final class DeliverySafetyPasteOperation: DictationPasteOperation {
     func perform() -> Bool {
         guard performCount == 0 else { return false }
         performCount += 1
-        if readsOnPerform { stagedTextWasRead = true }
+        if readsOnPerform { stagedTextWasMaterialized = true }
         onPerform?()
         return true
     }
@@ -588,6 +669,19 @@ final class DeliverySafetyBackend: DictationRecordingBackend {
     var reportsMetadata = false
     /// The context each Finish transform received. The transform then fails, so nothing is ever delivered.
     private(set) var transformContexts: [DictationContextSnapshot?] = []
+    /// Shortcut-press microphone calls, in order: "arm" or "disarm".
+    private(set) var microphoneCalls: [String] = []
+
+    func dictationArmMicrophone() { microphoneCalls.append("arm") }
+    func dictationDisarmMicrophone() { microphoneCalls.append("disarm") }
+    private(set) var discarded: [UUID] = []
+    var discardSucceeds = true
+    var beforeDiscardCompletes: (@MainActor () async -> Void)?
+    func dictationDiscard(sessionID: UUID) async -> Bool {
+        discarded.append(sessionID)
+        await beforeDiscardCompletes?()
+        return discardSucceeds
+    }
 
     func dictationBegin() async throws -> DictationRecordingHandle {
         try await dictationBegin(mode: .verbatim)

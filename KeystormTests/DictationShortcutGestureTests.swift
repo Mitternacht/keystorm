@@ -104,6 +104,43 @@ struct DictationGestureMachineTests {
         _ = machine.press(at: 100, isActive: false)
         #expect(machine.release(at: 50) == nil)
     }
+
+    @Test func `Abandoning a press undoes only a start`() {
+        var machine = DictationGestureMachine(mode: .tapOrHold)
+        #expect(machine.press(at: 1, isActive: false) == .start)
+        let startedTake = machine.abandonStart()
+        #expect(startedTake)
+        #expect(!machine.isKeyDown)
+        // A press that finished an active take has nothing to undo.
+        #expect(machine.press(at: 2, isActive: true) == .finish)
+        let finishedTake = machine.abandonStart()
+        let released = machine.abandonStart()
+        #expect(!finishedTake && !released)
+    }
+
+    @Test(arguments: [DictationShortcutMode.toggle, .pushToTalk, .tapOrHold])
+    func `A chord can undo the start press in every mode`(mode: DictationShortcutMode) {
+        var machine = DictationGestureMachine(mode: mode)
+        #expect(machine.press(at: 1, isActive: false) == .start)
+        let undone = machine.abandonStart()
+        #expect(undone)
+        // Its release does nothing afterwards.
+        #expect(machine.release(at: 1.2) == nil)
+    }
+
+    @Test func `A tap stamped at the key stays a tap however late the main thread sees it`() {
+        // Start blocks the main thread in Chrome and Electron; the release is handled 0.6 s late.
+        let pressed = carbonEventUptimeNanoseconds(100.0, now: 100_000_500_000)
+        let released = carbonEventUptimeNanoseconds(100.12, now: 100_720_000_000)
+        var machine = DictationGestureMachine(mode: .tapOrHold)
+        #expect(machine.press(at: TimeInterval(pressed) / 1e9, isActive: false) == .start)
+        #expect(machine.release(at: TimeInterval(released) / 1e9) == nil)
+    }
+
+    @Test(arguments: [0.0, -1.0, .nan, .infinity, 200.0])
+    func `A missing or future Carbon stamp falls back to now`(eventTime: Double) {
+        #expect(carbonEventUptimeNanoseconds(eventTime, now: 100_000_000_000) == 100_000_000_000)
+    }
 }
 
 struct ModifierKeyDecodingTests {
@@ -198,14 +235,42 @@ struct ModifierOnlyDetectorTests {
                 == [.pressed(at: 2.0), .released(at: 2.05)])
     }
 
-    @Test func aChordAfterConfirmationDoesNotBreakAHold() {
+    @Test func aLateChordOrAnyClickDoesNotBreakAHold() {
         var detector = ModifierOnlyDetector(target: .function)
         _ = detector.flagsChanged(keyCode: fnKey, rawFlags: Raw.fn, at: 1.0)
         #expect(detector.advance(now: 1.2) == [.pressed(at: 1.0)])
-        detector.otherInput(at: 1.5)
-        _ = detector.flagsChanged(keyCode: leftShiftKey, rawFlags: Raw.fn | Raw.leftShift, at: 1.6)
-        #expect(detector.flagsChanged(keyCode: leftShiftKey, rawFlags: Raw.fn, at: 1.7).isEmpty)
-        #expect(detector.flagsChanged(keyCode: fnKey, rawFlags: Raw.none, at: 2.0) == [.released(at: 2.0)])
+        // Clicking to place the caret while holding to talk is fine at any time.
+        #expect(detector.otherInput(at: 1.3, isKey: false).isEmpty)
+        // Keys more than a second into a hold are part of talking, not a chord.
+        #expect(detector.otherInput(at: 2.5).isEmpty)
+        _ = detector.flagsChanged(keyCode: leftShiftKey, rawFlags: Raw.fn | Raw.leftShift, at: 2.6)
+        #expect(detector.flagsChanged(keyCode: leftShiftKey, rawFlags: Raw.fn, at: 2.7).isEmpty)
+        #expect(detector.flagsChanged(keyCode: fnKey, rawFlags: Raw.none, at: 3.0) == [.released(at: 3.0)])
+    }
+
+    @Test func `Fn then Delete soon after cancels the start and its release`() {
+        var detector = ModifierOnlyDetector(target: .function)
+        _ = detector.flagsChanged(keyCode: fnKey, rawFlags: Raw.fn, at: 1.0)
+        #expect(detector.advance(now: 1.16) == [.pressed(at: 1.0)])
+        #expect(detector.otherInput(at: 1.25) == [.cancelled(at: 1.25)])
+        // More arrows while Fn is still down report nothing more.
+        #expect(detector.otherInput(at: 1.4).isEmpty)
+        #expect(detector.flagsChanged(keyCode: fnKey, rawFlags: Raw.none, at: 1.5).isEmpty)
+        // The next lone tap works again.
+        _ = detector.flagsChanged(keyCode: fnKey, rawFlags: Raw.fn, at: 3.0)
+        #expect(detector.flagsChanged(keyCode: fnKey, rawFlags: Raw.none, at: 3.05)
+                == [.pressed(at: 3.0), .released(at: 3.05)])
+    }
+
+    @Test func `A modifier joining soon after the confirmed press cancels it`() {
+        // Fn+Shift+arrow to select: Shift joins after Fn was confirmed.
+        var detector = ModifierOnlyDetector(target: .function)
+        _ = detector.flagsChanged(keyCode: fnKey, rawFlags: Raw.fn, at: 1.0)
+        _ = detector.advance(now: 1.2)
+        #expect(detector.flagsChanged(keyCode: leftShiftKey, rawFlags: Raw.fn | Raw.leftShift, at: 1.3)
+                == [.cancelled(at: 1.3)])
+        #expect(detector.flagsChanged(keyCode: leftShiftKey, rawFlags: Raw.fn, at: 1.4).isEmpty)
+        #expect(detector.flagsChanged(keyCode: fnKey, rawFlags: Raw.none, at: 1.5).isEmpty)
     }
 
     @Test func theOtherSideOfTheSameModifierIsNotTheTarget() {
@@ -518,6 +583,34 @@ struct DictationShortcutManagerTests {
         active = false
         monitor.emit(.pressed(at: 5.0)); monitor.emit(.released(at: 6.0))
         #expect(commands == [.start, .finish, .start, .finish])
+    }
+
+    @Test(arguments: [DictationShortcutMode.toggle, .pushToTalk, .tapOrHold])
+    func `A key chord after a modifier-only start reaches the flow as cancel`(mode: DictationShortcutMode) throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let monitor = FakeModifierMonitor()
+        let manager = ShortcutManager(defaults: defaults, registerOperation: { _, _, _ in -1 }, modifierMonitor: monitor)
+        for action in ShortcutAction.allCases { try manager.setShortcut(nil, for: action) }
+        try manager.setShortcut(GlobalShortcut(modifierKey: .function), for: .toggleDictation)
+        manager.setDictationShortcutMode(mode)
+        manager.start()
+        defer { manager.stop() }
+        var commands: [DictationGestureCommand] = []
+        manager.onDictationCommand = { commands.append($0) }
+        var active = false
+        manager.isDictationActive = { active }
+        // Fn held past the confirm delay starts; Delete soon after makes it a chord.
+        monitor.emit(.pressed(at: 1.0))
+        #expect(commands == [.start])
+        active = true
+        monitor.emit(.cancelled(at: 1.2))
+        #expect(commands == [.start, .cancel])
+        // A chord during a press that finished a take never cancels that take.
+        monitor.emit(.pressed(at: 3.0))
+        #expect(commands == [.start, .cancel, .finish])
+        monitor.emit(.cancelled(at: 3.2))
+        #expect(commands == [.start, .cancel, .finish])
     }
 
     @Test func monitorEdgesAreIgnoredWhileSuspendedOrStopped() throws {

@@ -31,6 +31,8 @@ enum DictationShortcutMode: String, CaseIterable, Codable, Identifiable, Sendabl
 /// What the gesture machine asks the dictation flow to do.
 enum DictationGestureCommand: Equatable, Sendable {
     case start, finish
+    /// The press that started a take turned out to be part of a key chord (Fn+Delete, Fn+arrow, Right ⌥+L).
+    case cancel
 }
 
 /// Turns raw shortcut press and release edges into start and finish commands.
@@ -52,6 +54,9 @@ struct DictationGestureMachine: Equatable, Sendable {
         case consumed
     }
     private var phase: Phase = .up
+    /// The key is still down from the press that started a take. Separate from `phase`: in toggle mode that press
+    /// is `.consumed` (its release does nothing), yet a chord can still undo it.
+    private var pressStartedTake = false
 
     init(mode: DictationShortcutMode = .tapOrHold, holdThreshold: TimeInterval = DictationGestureMachine.defaultHoldThreshold) {
         self.mode = mode
@@ -66,15 +71,18 @@ struct DictationGestureMachine: Equatable, Sendable {
         guard phase == .up else { return nil }
         if isActive {
             phase = .consumed
+            pressStartedTake = false
             return .finish
         }
         phase = mode == .toggle ? .consumed : .down(since: time)
+        pressStartedTake = true
         return .start
     }
 
     mutating func release(at time: TimeInterval) -> DictationGestureCommand? {
         let previous = phase
         phase = .up
+        pressStartedTake = false
         guard case .down(let since) = previous else { return nil }
         switch mode {
         case .toggle: return nil
@@ -84,7 +92,14 @@ struct DictationGestureMachine: Equatable, Sendable {
     }
 
     /// Forgets a key that is held. Used when the shortcut is rebound, suspended or cancelled by Escape.
-    mutating func reset() { phase = .up }
+    mutating func reset() { phase = .up; pressStartedTake = false }
+
+    /// Forgets the held key and reports whether its press started a take, which the caller should then cancel.
+    /// A press that finished a take (or was already released) has nothing to undo. Works in every mode.
+    mutating func abandonStart() -> Bool {
+        defer { phase = .up; pressStartedTake = false }
+        return phase != .up && pressStartedTake
+    }
 }
 
 /// A physical modifier key, identified by its key code, for shortcuts made of one modifier alone.
@@ -163,35 +178,43 @@ enum ModifierKey: UInt16, CaseIterable, Codable, Sendable {
 /// Detects a shortcut that is one modifier key pressed and released on its own.
 ///
 /// A chord such as Cmd+C must never count. A press is only reported once the key has been down for `confirmDelay`
-/// with no other key, modifier or mouse button involved; a tap shorter than that is reported at release. A chord
-/// that starts later, while the key is already confirmed as held, is ignored so a push-to-talk take is not broken.
-/// Pure value type with injected time; `ModifierShortcutMonitor` feeds it live events.
+/// with no other key, modifier or mouse button involved; a tap shorter than that is reported at release.
+/// A key or modifier that joins within `chordCancelWindow` of the press (Fn+Delete, Fn+arrow, Right ⌥+L on a German
+/// layout) reports `cancelled`: the user meant the chord, not dictation. Later keys and any mouse click are ignored,
+/// so a push-to-talk take is not broken. Pure value type with injected time; `ModifierShortcutMonitor` feeds it live events.
 struct ModifierOnlyDetector: Equatable, Sendable {
     enum Output: Equatable, Sendable {
         /// `at` is when the key physically went down, even if the press is confirmed later.
         case pressed(at: TimeInterval)
         case released(at: TimeInterval)
+        /// A confirmed press became a chord soon after it went down. Its release reports nothing.
+        case cancelled(at: TimeInterval)
     }
 
     static let defaultConfirmDelay: TimeInterval = 0.15
+    /// A chord this soon after the press undoes the start. People reach for Fn+arrow well inside a second.
+    static let defaultChordCancelWindow: TimeInterval = 1.0
 
     private(set) var target: ModifierKey
     var confirmDelay: TimeInterval
+    var chordCancelWindow: TimeInterval
 
     private enum Phase: Equatable {
         case idle
         /// The target went down alone. Not reported yet, since a chord may follow.
         case pending(since: TimeInterval)
         /// The press was reported; the release will be too.
-        case held
+        case held(since: TimeInterval)
         /// A chord or a pre-held modifier. Nothing is reported until the target is released.
         case rejected
     }
     private var phase: Phase = .idle
 
-    init(target: ModifierKey, confirmDelay: TimeInterval = ModifierOnlyDetector.defaultConfirmDelay) {
+    init(target: ModifierKey, confirmDelay: TimeInterval = ModifierOnlyDetector.defaultConfirmDelay,
+         chordCancelWindow: TimeInterval = ModifierOnlyDetector.defaultChordCancelWindow) {
         self.target = target
         self.confirmDelay = confirmDelay
+        self.chordCancelWindow = chordCancelWindow
     }
 
     /// When `advance(now:)` must next run, or nil if nothing is waiting.
@@ -227,25 +250,39 @@ struct ModifierOnlyDetector: Equatable, Sendable {
             }
             if !others.isEmpty { phase = .rejected }
             return []
-        case .held:
-            guard !targetDown else { return [] }
-            phase = .idle
-            return [.released(at: time)]
+        case .held(let since):
+            guard targetDown else {
+                phase = .idle
+                return [.released(at: time)]
+            }
+            return others.isEmpty ? [] : cancelIfChord(since: since, at: time)
         case .rejected:
             if !targetDown { phase = .idle }
             return []
         }
     }
 
-    /// A key press or mouse button while the target is down makes it part of a chord.
-    mutating func otherInput(at time: TimeInterval) {
-        if case .pending = phase { phase = .rejected }
+    /// A key press or mouse button while the target is down makes it part of a chord. After the press was
+    /// confirmed, only a key soon after it undoes the start; a click (placing the caret) never does.
+    @discardableResult
+    mutating func otherInput(at time: TimeInterval, isKey: Bool = true) -> [Output] {
+        switch phase {
+        case .pending: phase = .rejected; return []
+        case .held(let since) where isKey: return cancelIfChord(since: since, at: time)
+        default: return []
+        }
+    }
+
+    private mutating func cancelIfChord(since: TimeInterval, at time: TimeInterval) -> [Output] {
+        guard time - since <= chordCancelWindow else { return [] }
+        phase = .rejected
+        return [.cancelled(at: time)]
     }
 
     /// Confirms a press once it has stood alone for `confirmDelay`.
     mutating func advance(now: TimeInterval) -> [Output] {
         guard case .pending(let since) = phase, now - since >= confirmDelay else { return [] }
-        phase = .held
+        phase = .held(since: since)
         return [.pressed(at: since)]
     }
 }
