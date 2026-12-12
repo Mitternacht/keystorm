@@ -68,6 +68,35 @@ struct DictationCleanValidatorTests {
         try DictationTransformPolicy.validateText(output, source: source, mode: .clean)
     }
 
+    @Test(arguments: [
+        ("Do not send it. I mean tomorrow.", "Do send it. I mean tomorrow."),
+        ("Bitte nicht senden, ich meine morgen.", "Bitte senden, ich meine morgen."),
+        ("Can we meet um, halb acht?", "Can we meet halb acht?"),
+        ("Keep the draft. Tell Luis, I mean Lara.", "Tell Lara."),
+        ("Open /tmp/report now.", "Open tmp report now."),
+        ("Use project_name twice.", "Use project name twice."),
+        ("Keep €45 and $45.", "Keep 45 and $45."),
+        ("Keep 35 € today.", "Keep 35 today."),
+        ("Move €45 and 45.", "Move 45 and €45."),
+        ("Reserve €45, I mean tomorrow.", "Reserve tomorrow."),
+        ("Use project_name, no wait, from tomorrow.", "Use from tomorrow."),
+        ("Keep /tmp/report, no wait, after lunch.", "Keep after lunch."),
+        ("Check 7 [unclear] tomorrow.", "Check 7 unclear tomorrow."),
+        ("Use the the, the local tool.", "Use the local tool."),
+        ("It had had enough.", "It had enough."),
+        ("That was very, very kind.", "That was very kind."),
+        ("Deliver to the lab, I mean Tuesday.", "Deliver Tuesday."),
+        ("Meet on Tuesday, no wait, Wednesday.", "On Tuesday no wait Wednesday."),
+        ("We said no. Wait for a signal.", "We wait for a signal."),
+        ("It works. I mean it.", "It works. It."),
+        ("Call on Tuesday, no wait. Tomorrow is fine.", "Call on tomorrow is fine."),
+    ])
+    func auditMeaningGuards(source: String, output: String) {
+        #expect(throws: DictationTransformError.changedContent) {
+            try DictationTransformPolicy.validateText(output, source: source, mode: .clean)
+        }
+    }
+
     // MARK: Rejected
 
     private static let rejectedContent: [(String, String)] = [

@@ -76,6 +76,8 @@ final class LiveAudioBuffer: @unchecked Sendable {
     private var sliceScratch: AVAudioPCMBuffer?
     private var outputScratch: AVAudioPCMBuffer?
     private var scratchBufferAllocations = 0
+    // At most one preview consumer waits on this capture generation.
+    private var waiting: (after: Int64, samples: Int, ready: AsyncStream<Void>.Continuation)?
 
     init(format: AVAudioFormat, intervalID: UUID, processingQueue: DispatchQueue? = nil,
          levelMeter: InputLevelMeter = .shared) {
@@ -152,6 +154,10 @@ final class LiveAudioBuffer: @unchecked Sendable {
                         }
                         convertedFrames += Int64(count)
                         processedSequence = ticket.sequence
+                        if let waiting, processedSequence > waiting.after, ring.count >= waiting.samples {
+                            self.waiting = nil
+                            waiting.ready.finish()
+                        }
                     } catch {
                         let message = String(("Live preview conversion failed: " + error.localizedDescription).prefix(300))
                         admission.withLock { state in drop(&state, message: message) }
@@ -160,6 +166,25 @@ final class LiveAudioBuffer: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// Called only when a decode is due. Conversion signals the waiting task once enough
+    /// actual audio is available. The capture callback never waits or creates a task.
+    func waitForSamples(after sequence: Int64, minimumSamples: Int) async {
+        let (signal, ready) = AsyncStream<Void>.makeStream()
+        queue.async { [self] in
+            let state = admission.withLock { $0 }
+            if !state.accepting || (processedEpoch == state.epoch && processedSequence > sequence && ring.count >= minimumSamples) {
+                ready.finish()
+            } else {
+                waiting?.ready.finish()
+                waiting = (sequence, minimumSamples, ready)
+                // Allow the third 100 ms buffer to reach the mirror even when capture
+                // starts just after this wait. A stalled converter still yields.
+                queue.asyncAfter(deadline: .now() + .milliseconds(500)) { ready.finish() }
+            }
+        }
+        for await _ in signal { }
     }
 
     func snapshot(after sequence: Int64, minimumSamples: Int = 12_800) async -> LiveAudioWindow? {
@@ -203,6 +228,8 @@ final class LiveAudioBuffer: @unchecked Sendable {
             levelMeter.reset()
             queue.async { [self] in
                 reset(epoch: -1, start: 0)
+                waiting?.ready.finish()
+                waiting = nil
                 ring.releaseStorage()
                 inputScratch = nil
                 normalizedScratch = nil

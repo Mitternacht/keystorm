@@ -378,9 +378,13 @@ final class AudioCapture {
     }
     #endif
 
-    func liveWindow(after sequence: Int64, minimumSamples: Int = 12_800) async -> LiveAudioWindow? {
+    func liveWindow(after sequence: Int64, minimumSamples: Int = 12_800, waitForAudio: Bool = false) async -> LiveAudioWindow? {
         guard isRecording, let liveBuffer else { return nil }
         let token = generation
+        if waitForAudio {
+            await liveBuffer.waitForSamples(after: sequence, minimumSamples: minimumSamples)
+            guard !Task.isCancelled else { return nil }
+        }
         let window = await liveBuffer.snapshot(after: sequence, minimumSamples: minimumSamples)
         guard isRecording, generation == token, self.liveBuffer === liveBuffer else { return nil }
         return window

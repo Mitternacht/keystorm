@@ -55,6 +55,12 @@ struct SourceReference: Codable, Equatable, Sendable, Identifiable {
     var quote: String
 }
 
+/// Word positions in this exact ASR text where word timing separated two copies of a phrase.
+struct DictationPauseEvidence: Codable, Equatable, Sendable {
+    let sourceSHA256: String
+    let wordOffsets: [Int]
+}
+
 struct TranscriptRevision: Identifiable, Codable, Equatable, Sendable {
     var id = UUID()
     var createdAt = Date()
@@ -69,6 +75,9 @@ struct TranscriptRevision: Identifiable, Codable, Equatable, Sendable {
     var timingPrecision: TimingPrecision = .window
     var configurationID: UUID?
     var isComplete = true
+    /// Set only when overlapping decodes locate the same spoken token at a shared segment edge.
+    var leadingDuplicateOfSegmentID: UUID?
+    var dictationPauses: DictationPauseEvidence?
     var replacedRevisionIDs: [UUID] {
         var seen = Set<UUID>()
         return ((replacesID.map { [$0] } ?? []) + (replacesIDs ?? [])).filter { seen.insert($0).inserted }

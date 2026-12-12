@@ -896,6 +896,9 @@ final class WorkspaceModel {
                 guard self.captureEpoch == epoch, self.recordingSessionID == id,
                       self.capture.isRecording, !self.terminating else { return }
                 self.memoryMeasurements = memory
+                if memory["workerMemoryIsCached"] == 0, memory["textModelLoaded"] == 1 {
+                    self.textPrewarm?.disarm()
+                }
                 self.speechPhaseReady = true
                 self.startLiveTranscription(sessionID: id, intervalID: intervalID, epoch: epoch)
             }
@@ -969,7 +972,9 @@ final class WorkspaceModel {
         // Tail transcription starts after the recorder has drained. Preparing an edit remains deliberate.
         if installedModelIDs.contains(selectedSpeechModelID) {
             // Short dictation gets one saved-audio pass at Finish, including when Finish pauses capture.
-            guard session(id)?.dictation == nil || recordingHUDPausedElapsed >= LivePreviewPacing.shortDictationSeconds else {
+            let foregroundFinish = recordingHUDSession?.takeID.map { foregroundDictationTakes.contains($0) } == true
+            guard !foregroundFinish,
+                  session(id)?.dictation == nil || recordingHUDPausedElapsed > LivePreviewPacing.shortDictationSeconds else {
                 scheduleSpeechIdleRelease()
                 return
             }
@@ -1174,10 +1179,11 @@ final class WorkspaceModel {
                 let elapsed = self.recordingTakeElapsedBeforeInterval + self.capture.elapsed
                 if cycleStarted >= max(retryAfter, nextPreviewAt),
                    self.isLivePreviewVisible(),
-                   let window = await self.capture.liveWindow(after: sequence, minimumSamples: isDictation ? 4_800 : 12_800),
+                   let window = await self.capture.liveWindow(after: sequence, minimumSamples: isDictation ? 4_800 : 12_800, waitForAudio: isDictation),
                    self.liveCaptureMatches(id, intervalID: intervalID, epoch: epoch),
                    self.isLivePreviewVisible(),
                    window.intervalID == intervalID, self.canDecodePreview(isDictation: isDictation), !Task.isCancelled {
+                    let decodeStarted = ContinuousClock.now
                     var attemptedDecode = false
                     if window.discontinuityCount != previousDiscontinuities {
                         previousDiscontinuities = window.discontinuityCount
@@ -1242,26 +1248,42 @@ final class WorkspaceModel {
                     }
                     if attemptedDecode {
                         sequence = window.sequence
-                        nextPreviewAt = cycleStarted.advanced(by: LivePreviewPacing.interval(sequence: sequence,
+                        nextPreviewAt = decodeStarted.advanced(by: LivePreviewPacing.interval(sequence: sequence,
                             lastDecode: lastPreviewDecode, decodedSamples: plan.window.samples.count, isDictation: isDictation,
                             recovering: incrementalPreview.needsDictationRetry))
                     }
                 }
                 guard !Task.isCancelled, self.liveCaptureMatches(id, intervalID: intervalID, epoch: epoch) else { break }
-                // Clean and Email prewarm after 0.8 seconds of audio even with no visible preview.
-                if self.capture.elapsed >= 0.8 { self.startTextPrewarmIfDue(epoch: epoch) }
+                // Let the first visible words use the resident speech decoder. Silence still gets
+                // a bounded lead, and a hidden preview has no first display to wait for.
+                if receivedFirstText || !self.isLivePreviewVisible() ||
+                    self.capture.elapsed >= TextPrewarmPolicy.maximumPreviewLeadSeconds {
+                    self.startTextPrewarmIfDue(epoch: epoch)
+                }
                 if self.progressiveTranscriptionRequested, self.workTask == nil,
-                   !isDictation || elapsed >= LivePreviewPacing.shortDictationSeconds {
+                   !isDictation || elapsed > LivePreviewPacing.shortDictationSeconds {
                     self.progressiveTranscriptionRequested = false
-                    // One saved core per turn prevents either lane from starving the other.
+                    // Admit one new saved window per turn. Its validated result can cover adjacent cores.
                     await self.performLiveWork("Reconciling saved audio", clearsError: true) {
-                        try await self.runTranscription(id, retryIncomplete: false, maximumCores: 1)
+                        try await self.runTranscription(id, retryIncomplete: false, maximumWindows: 1)
                     }
                 }
-                // Poll capture and visibility even while the next decode is deferred.
-                let pollingInterval = self.capture.elapsed < 0.8 || (isDictation && self.isLivePreviewVisible())
-                    ? LivePreviewPacing.firstWindowInterval : .milliseconds(250)
-                do { try await Task.sleep(for: pollingInterval) } catch { break }
+                // The visible dictation lane sleeps until the next decode deadline. If the
+                // capture hasn't produced enough PCM then, the mirror wakes it on arrival.
+                let remaining = ContinuousClock.now.duration(to: max(retryAfter, nextPreviewAt))
+                let delay: Duration
+                if isDictation && self.isLivePreviewVisible() && remaining > .zero {
+                    delay = min(remaining, .milliseconds(650))
+                } else {
+                    delay = self.capture.elapsed < 0.8 || isDictation && self.isLivePreviewVisible()
+                        ? LivePreviewPacing.firstWindowInterval : .milliseconds(250)
+                }
+                var nextWake = delay
+                let prewarmLead = TextPrewarmPolicy.maximumPreviewLeadSeconds
+                if self.textPrewarm?.isArmed(for: epoch) == true, self.capture.elapsed < prewarmLead {
+                    nextWake = min(delay, max(.milliseconds(20), .seconds(prewarmLead - self.capture.elapsed)))
+                }
+                do { try await Task.sleep(for: nextWake) } catch { break }
             }
         }
     }
@@ -1286,7 +1308,7 @@ final class WorkspaceModel {
         guard livePreviewTask == nil else { return }
         guard !terminating, speechPhaseReady, workTask == nil, !changingCapture, let inference,
               installedModelIDs.contains(selectedSpeechModelID), recordingSessionID == id, isRecording,
-              session(id)?.dictation == nil || recordingHUDElapsed >= LivePreviewPacing.shortDictationSeconds else { return }
+              session(id)?.dictation == nil || recordingHUDElapsed > LivePreviewPacing.shortDictationSeconds else { return }
         Task { @MainActor [weak self] in
             guard let self, self.workTask == nil else { return }
             await self.performWork("Transcribing saved audio", kind: .speech) {
@@ -1321,8 +1343,8 @@ final class WorkspaceModel {
     static func shortDictationWindow(_ segments: [AudioSegment], pending: [AudioSegment]) -> [AudioSegment]? {
         guard (2...3).contains(segments.count), segments.map(\.id) == pending.map(\.id),
               let first = segments.first, let last = segments.last,
-              last.endTime - first.startTime < LivePreviewPacing.shortDictationSeconds,
-              segments.reduce(0, { $0 + $1.duration }) < LivePreviewPacing.shortDictationSeconds,
+              last.endTime - first.startTime <= LivePreviewPacing.shortDictationSeconds,
+              segments.reduce(0, { $0 + $1.duration }) <= LivePreviewPacing.shortDictationSeconds,
               zip(segments, segments.dropFirst()).allSatisfy({ left, right in
                   left.intervalID == right.intervalID && abs(left.endTime - right.startTime) <= 1 / left.sampleRate
               }) else { return nil }
@@ -1373,13 +1395,15 @@ final class WorkspaceModel {
             let result = try await inference.transcribeWindow(segments: segments, directory: directory, model: model)
             recordPerformance(kind: "speech.window", milliseconds: started.duration(to: .now).milliseconds)
             try Task.checkCancellation()
-            if result.transcript.isComplete,
+            if result.coversWholeWindow,
                !result.words.isEmpty || result.transcript.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                result.words.allSatisfy({ $0.startTime.isFinite && $0.endTime.isFinite && $0.endTime >= $0.startTime &&
                    $0.startTime >= first.startTime - 0.5 && $0.endTime <= last.endTime + 0.5 }) {
                 job.status = .completed
                 job.completedUnits = 1
-                try await recordTranscriptionResult(result.transcript, source: first, job: job, sessionID: id)
+                var transcript = result.transcript
+                transcript.recordDictationPauses(in: result.words)
+                try await recordTranscriptionResult(transcript, source: first, job: job, sessionID: id)
                 return true
             }
             job.status = .incomplete
@@ -1402,7 +1426,7 @@ final class WorkspaceModel {
         }
     }
 
-    private func runTranscription(_ id: UUID, retryIncomplete: Bool, maximumCores: Int = .max) async throws {
+    private func runTranscription(_ id: UUID, retryIncomplete: Bool, maximumWindows: Int = .max) async throws {
         guard let inference, let store, let model = ModelCatalog.models.first(where: { $0.id == selectedSpeechModelID }) else { throw KeystormError.message("Choose a local speech model.") }
         let configuration = try await inference.configuration(for: model)
         try await remember(configuration, in: id)
@@ -1420,17 +1444,29 @@ final class WorkspaceModel {
                                               inference: inference, store: store, directory: directory) {
             return
         }
-        var processedCores = 0
-        for core in candidates {
-            if processedCores >= maximumCores {
-                progressiveTranscriptionRequested = true
-                break
-            }
+        // One verified window can own adjacent cores. Keep only the immediately
+        // preceding result inside this operation, using the same immutable segment identities.
+        var reusable: (coreID: UUID, segments: [AudioSegment], result: SpeechWindowResult)?
+        var decodedWindows = 0
+        for (offset, core) in candidates.enumerated() {
             try Task.checkCancellation()
             let snapshot = try requireSession(id)
             let ordered = snapshot.availableSegments
             guard let context = Self.transcriptionWindow(for: core, in: ordered) else { continue }
-            let window = context.segments
+            var window = context.segments
+            if initial.dictation != nil, window.first?.id == core.id,
+               offset + 1 < candidates.count, window.last?.id == candidates[offset + 1].id,
+               let next = Self.transcriptionWindow(for: candidates[offset + 1], in: ordered),
+               next.segments.starts(with: window), next.segments.reduce(0, { $0 + $1.duration }) <= LocalInference.maximumWindowSeconds {
+                window = next.segments
+            }
+            let shared = reusable.flatMap { cached in
+                cached.segments.suffix(window.count).elementsEqual(window) ? cached : nil
+            }
+            if decodedWindows >= maximumWindows && shared == nil {
+                progressiveTranscriptionRequested = true
+                break
+            }
             // Closed intervals reconcile while a resumed interval records; only its active tail waits.
             if recordingSessionID == id, isRecording, recordingHUDSession?.intervalID == core.intervalID,
                !context.hasRightContext { continue }
@@ -1438,9 +1474,16 @@ final class WorkspaceModel {
             var job = ProcessingJob(stage: .transcription, status: .running, inputIDs: [core.id], configurationID: configuration.id, totalUnits: 1)
             try await recordTranscriptionJob(job, sessionID: id)
             do {
-                let startedAt = ContinuousClock.now
-                var result = try await inference.transcribeWindow(segments: window, directory: directory, model: model, coreSegmentID: core.id)
-                recordPerformance(kind: "speech.window", milliseconds: startedAt.duration(to: .now).milliseconds)
+                var result: SpeechWindowResult
+                if let shared {
+                    window = shared.segments
+                    result = shared.result
+                } else {
+                    decodedWindows += 1
+                    let startedAt = ContinuousClock.now
+                    result = try await inference.transcribeWindow(segments: window, directory: directory, model: model, coreSegmentID: core.id)
+                    recordPerformance(kind: "speech.window", milliseconds: startedAt.duration(to: .now).milliseconds)
+                }
                 try Task.checkCancellation()
                 func timingsAreValid(_ result: SpeechWindowResult, in segments: [AudioSegment]) -> Bool {
                     result.words.allSatisfy { $0.startTime.isFinite && $0.endTime.isFinite && $0.endTime >= $0.startTime && $0.startTime >= segments[0].startTime - 0.5 && $0.endTime <= segments.last!.endTime + 0.5 }
@@ -1478,34 +1521,42 @@ final class WorkspaceModel {
                                           Int(core.startTime) / 60, Int(core.startTime) % 60, Int(core.endTime) / 60, Int(core.endTime) % 60)
                     }
                 }
+                reusable = initial.dictation != nil && canCrop && omission == nil && resultSegments == window
+                    && result.coversWholeWindow ? (core.id, window, result) : nil
                 let owned = ownedWords(result)
-                var transcript = result.transcript
-                transcript.segmentIDs = [core.id]
-                transcript.startTime = core.startTime
-                transcript.endTime = core.endTime
+                var transcript = result.revision(owning: core)
                 var seamBridgeWords: [String] = []
                 if canCrop {
                     let hasLeftContext = resultSegments.first?.id != core.id
                     let hasRightContext = resultSegments.last?.id != core.id
-                    func words(from lower: Double, to upper: Double) -> [String] {
+                    func words(from lower: Double, to upper: Double) -> [TimedSpeechWord] {
                         result.words.filter { word in
                             let midpoint = (word.startTime + word.endTime) / 2
                             return midpoint >= lower && midpoint < upper
-                        }.map(\.word)
+                        }
                     }
+                    // A shared decode has one set of timestamps: neighbouring midpoint partitions
+                    // already cover each word exactly once, including deliberate repeats.
                     if hasLeftContext, let index = ordered.firstIndex(where: { $0.id == core.id }), index > 0,
+                       shared?.coreID != ordered[index - 1].id,
                        ordered[index - 1].intervalID == core.intervalID, abs(ordered[index - 1].endTime - core.startTime) < 0.05,
                        let previous = seamTails[ordered[index - 1].id] {
-                        seamBridgeWords = Self.seamBridge(tail: previous.words, lead: words(from: core.startTime - Self.seamMargin, to: core.startTime),
-                                                          lastOwned: previous.lastOwned)
+                        seamBridgeWords = Self.timedSeamBridge(tail: previous.words, lead: words(from: core.startTime - Self.seamMargin, to: core.startTime),
+                                                              previous: previous.lastOwned, next: owned.first, boundary: core.startTime)
+                        if seamBridgeWords.isEmpty, Self.sameSeamSound(previous.lastOwned, owned.first, boundary: core.startTime) {
+                            transcript.leadingDuplicateOfSegmentID = ordered[index - 1].id
+                        }
                     }
                     if seamTails.count > 256 { seamTails.removeAll() }
                     seamTails[core.id] = SeamTail(words: hasRightContext ? words(from: core.endTime, to: core.endTime + Self.seamMargin) : [],
-                                                  lastOwned: owned.last?.word)
+                                                  lastOwned: owned.last)
                 }
                 transcript.text = canCrop ? (seamBridgeWords + owned.map(\.word)).joined(separator: " ") : result.transcript.rawText
                 // Dictation retains the owned ASR span, so adjacent context windows cannot duplicate raw output.
-                if snapshot.dictation != nil, canCrop { transcript.rawText = transcript.text }
+                if snapshot.dictation != nil, canCrop {
+                    transcript.rawText = transcript.text
+                    if omission == nil { transcript.recordDictationPauses(in: owned, leadingWords: seamBridgeWords) }
+                }
                 transcript.isComplete = canCrop
                 transcript.timingPrecision = .window
                 transcript.replacesID = snapshot.currentTranscripts.last(where: { $0.segmentIDs == [core.id] && !$0.isComplete })?.id
@@ -1521,7 +1572,6 @@ final class WorkspaceModel {
                 refreshRecordingHUDCoverage(sessionID: id, segment: core,
                     text: canCrop ? (automatic.revisions.last?.text ?? output.text) : "", isComplete: canCrop)
                 if !canCrop { throw KeystormError.message(job.error!) }
-                processedCores += 1
             } catch {
                 let message = error.localizedDescription
                 try? await mutate(id, incrementalTranscription: true) { session in
@@ -3189,7 +3239,11 @@ final class WorkspaceModel {
               !isEditingRecording, installTokens.isEmpty,
               installedModelIDs.contains(ModelCatalog.primaryText.id),
               textPrewarm.claim(epoch: epoch) else { return }
-        beginTextPrewarm(textPrewarm)
+        beginTextPrewarm(textPrewarm) { [weak self] run in
+            guard run.outcome == .releasing, let self, self.captureEpoch == epoch,
+                  self.isRecording, !self.terminating else { return }
+            textPrewarm.retryAfterRelease(epoch: epoch)
+        }
     }
 
     @discardableResult
@@ -3870,8 +3924,26 @@ extension WorkspaceModel: DictationRecordingBackend {
 
     /// Words a window heard just after its right edge (`words`), and the last word it kept (`lastOwned`).
     nonisolated struct SeamTail: Sendable {
-        var words: [String]
-        var lastOwned: String?
+        var words: [TimedSpeechWord]
+        var lastOwned: TimedSpeechWord?
+    }
+
+    nonisolated static func seamWordKey(_ word: String) -> String {
+        let key = String(word.reversed().drop(while: { ".,!?;:…".contains($0) }).reversed()).lowercased()
+        return key.contains(where: { $0.isLetter || $0.isNumber }) ? key : ""
+    }
+
+    /// The left and right decode placed the same token on opposite sides of the
+    /// ownership boundary. Adjacent clips or equal spellings alone cannot establish that.
+    nonisolated static func sameSeamSound(_ left: TimedSpeechWord?, _ right: TimedSpeechWord?, boundary: Double) -> Bool {
+        guard let left, let right else { return false }
+        let overlap = min(left.endTime, right.endTime) - max(left.startTime, right.startTime)
+        let longest = max(left.endTime - left.startTime, right.endTime - right.startTime)
+        let leftMidpoint = (left.startTime + left.endTime) / 2
+        let rightMidpoint = (right.startTime + right.endTime) / 2
+        return !seamWordKey(left.word).isEmpty && seamWordKey(left.word) == seamWordKey(right.word) &&
+            leftMidpoint < boundary && rightMidpoint >= boundary && rightMidpoint - leftMidpoint <= 0.12 &&
+            longest > 0 && overlap >= longest * 0.5
     }
 
     /// The word or words at a seam that neither neighbour kept. Each window keeps the words whose midpoint falls inside
@@ -3881,44 +3953,82 @@ extension WorkspaceModel: DictationRecordingBackend {
     /// words on the seam and nobody kept them, so they are returned. A word equal to the one the left window
     /// already ended on is left out, because that is a repeated word, not a lost one.
     nonisolated static func seamBridge(tail: [String], lead: [String], lastOwned: String?) -> [String] {
-        func key(_ word: String) -> String { word.lowercased().filter { $0.isLetter || $0.isNumber } }
         var count = min(tail.count, lead.count, 3)
         while count > 0 {
-            let matches = zip(tail.prefix(count), lead.suffix(count)).allSatisfy { !key($0).isEmpty && key($0) == key($1) }
+            let matches = zip(tail.prefix(count), lead.suffix(count)).allSatisfy { !seamWordKey($0).isEmpty && seamWordKey($0) == seamWordKey($1) }
             if matches { break }
             count -= 1
         }
         guard count > 0 else { return [] }
         let bridge = Array(tail.prefix(count))
-        if let lastOwned, key(lastOwned) == key(bridge[0]) { return [] }
+        if let lastOwned, seamWordKey(lastOwned) == seamWordKey(bridge[0]) { return [] }
+        return bridge
+    }
+
+    nonisolated static func timedSeamBridge(tail: [TimedSpeechWord], lead: [TimedSpeechWord],
+                                             previous: TimedSpeechWord?, next: TimedSpeechWord?, boundary: Double) -> [String] {
+        let bridge = seamBridge(tail: tail.map(\.word), lead: lead.map(\.word), lastOwned: nil)
+        guard !bridge.isEmpty, let first = tail.first,
+              zip(lead.suffix(bridge.count), tail.prefix(bridge.count))
+                  .allSatisfy({ sameSeamSound($0, $1, boundary: boundary) }) else { return [] }
+        let leftEdge = lead[lead.count - bridge.count]
+        let rightEdge = tail[bridge.count - 1]
+        // When an owned neighbour repeats the lost word, retain both only if both
+        // windows place the lost sound apart from that neighbour and agree at the seam.
+        if let previous, seamWordKey(previous.word) == seamWordKey(first.word),
+           previous.endTime > min(first.startTime, leftEdge.startTime) {
+            return []
+        }
+        if let next, let last = lead.last, seamWordKey(next.word) == seamWordKey(rightEdge.word),
+           next.startTime < max(last.endTime, rightEdge.endTime) {
+            return []
+        }
         return bridge
     }
 
     /// Joins the per-segment transcripts of a take. Each segment is decoded in its own window, so a word that
     /// straddles the seam between two segments can come out twice ("über über", "días días"). When one segment
-    /// ends and the next starts with the same word, directly adjacent in the audio, the second copy goes; sentence
-    /// punctuation it carried moves to the first. Someone really saying a word twice exactly at a seam is rare
-    /// next to the decoder doing it, and a double word anywhere else is never touched.
+    /// ends and the next starts with the same timed sound, keep it once with its punctuation.
+    /// Older revisions without acoustic evidence preserve both words.
     static func stitchedText(_ transcripts: [TranscriptRevision], _ text: KeyPath<TranscriptRevision, String>) -> String {
-        func key(_ word: Substring) -> String { word.lowercased().filter { $0.isLetter || $0.isNumber } }
+        stitchedChunks(transcripts, text).map { $0.joined(separator: " ") }.joined(separator: " ")
+    }
+
+    private static func stitchedChunks(_ transcripts: [TranscriptRevision], _ text: KeyPath<TranscriptRevision, String>) -> [[String]] {
         func trailingPunctuation(_ word: Substring) -> String { String(word.reversed().prefix { !$0.isLetter && !$0.isNumber }.reversed()) }
-        var output: [String] = []
+        var output: [[String]] = []
         var previous: TranscriptRevision?
         for transcript in transcripts {
-            var words = transcript[keyPath: text].split(whereSeparator: \.isWhitespace)
-            if let previous, abs(previous.endTime - transcript.startTime) < 0.05,
-               let lastIndex = output.indices.last, let incoming = words.first {
-                let kept = output[lastIndex]
-                if !key(incoming).isEmpty, key(incoming) == key(Substring(kept)) {
+            let displayed = transcript[keyPath: text]
+            var words = displayed.split(whereSeparator: \.isWhitespace)[...]
+            if let previous, let duplicate = transcript.leadingDuplicateOfSegmentID, previous.segmentIDs.last == duplicate,
+               abs(previous.endTime - transcript.startTime) < 0.05,
+               let chunk = output.indices.last, let lastIndex = output[chunk].indices.last, let incoming = words.first {
+                let kept = output[chunk][lastIndex]
+                if !seamWordKey(kept).isEmpty, seamWordKey(String(incoming)) == seamWordKey(kept) {
                     let punctuation = trailingPunctuation(incoming)
-                    if !punctuation.isEmpty, trailingPunctuation(Substring(kept)).isEmpty { output[lastIndex] = kept + punctuation }
+                    if !punctuation.isEmpty, trailingPunctuation(Substring(kept)).isEmpty { output[chunk][lastIndex] = kept + punctuation }
                     words.removeFirst()
                 }
             }
-            output.append(contentsOf: words.map(String.init))
-            if !words.isEmpty { previous = transcript } else if previous != nil { previous = transcript }
+            if !words.isEmpty {
+                // A proven within-segment pause is the same protected repetition
+                // boundary as two independently owned chunks. Legacy and edited
+                // text need no offset migration and cannot inherit stale evidence.
+                var lower = words.startIndex
+                if let evidence = transcript.dictationPauses, displayed.utf8.elementsEqual(transcript.rawText.utf8),
+                   evidence.sourceSHA256 == DictationTransformPolicy.sourceDigest(transcript.rawText) {
+                    for split in evidence.wordOffsets where split > lower && split < words.endIndex {
+                        output.append(words[lower..<split].map(String.init))
+                        lower = split
+                    }
+                }
+                output.append(words[lower...].map(String.init))
+            }
+            // An empty chunk owns no tail and cannot donate the last word of an earlier interval.
+            previous = words.isEmpty ? nil : transcript
         }
-        return output.joined(separator: " ")
+        return output
     }
 
     /// Never expose a partial window as a complete insertion candidate.
@@ -3973,7 +4083,9 @@ extension WorkspaceModel: DictationRecordingBackend {
             throw KeystormError.message("Some saved audio has not been transcribed completely. Nothing was inserted; finish again to retry.")
         }
         let rawText = stitchedText(transcripts, \.rawText).trimmingCharacters(in: .whitespacesAndNewlines)
-        var text = stitchedText(transcripts, \.text).trimmingCharacters(in: .whitespacesAndNewlines)
+        let chunks = stitchedChunks(transcripts, \.text)
+        let stitched = chunks.map { $0.joined(separator: " ") }.joined(separator: " ")
+        var text = stitched
         guard !text.isEmpty else { throw DictationNoSpeechError() }
         // Spoken punctuation and line breaks ("comma", "new line", "Absatz") become symbols here, before any
         // Clean or Email step. The raw transcript stays as recognized.
@@ -3986,9 +4098,20 @@ extension WorkspaceModel: DictationRecordingBackend {
         // Clean and Email start from text without fillers and stutters; Verbatim stays as recognized.
         if let mode = snapshot.dictation?.recordings.first(where: { $0.id == takeID })?.captureMode,
            mode == .clean || mode == .email {
-            text = DictationFillerCleanup.apply(to: text)
+            let repeated = DictationCleanValidator.boundaryRepetitions(in: chunks)
+            text = DictationCleanValidator.cleanFillers(in: text, stitched: stitched, protecting: repeated)
         }
         return DictationTextRevision(rawText: rawText, text: text, sourceTranscriptIDs: transcripts.map(\.id))
+    }
+
+    static func validateBoundaryRepetitions(in session: VoiceSession, source: DictationTextRevision, output: String) throws {
+        guard !source.sourceTranscriptIDs.isEmpty, source.text != output else { return }
+        let ids = Set(source.sourceTranscriptIDs)
+        let transcripts = session.transcripts.filter { ids.contains($0.id) }.sorted { $0.startTime < $1.startTime }
+        guard transcripts.count > 1 || transcripts.first?.dictationPauses != nil else { return }
+        let chunks = stitchedChunks(transcripts, \.text)
+        let repeats = DictationCleanValidator.boundaryRepetitions(in: chunks)
+        try DictationCleanValidator.preserve(repeats, source: source.text, output: output)
     }
 
     func dictationTransform(_ handle: DictationRecordingHandle, source: DictationTextRevision,
@@ -4034,6 +4157,7 @@ extension WorkspaceModel: DictationRecordingBackend {
             throw KeystormError.message("The source changed while generating. The current text is unchanged.")
         }
         try DictationTransformPolicy.validate(output, request: request)
+        if mode == .clean { try Self.validateBoundaryRepetitions(in: requireSession(handle.sessionID), source: source, output: output.text) }
         return output
     }
 
@@ -4057,6 +4181,7 @@ extension WorkspaceModel: DictationRecordingBackend {
             guard let index = session.dictation?.recordings.firstIndex(where: { $0.id == handle.takeID }) else {
                 throw KeystormError.message("This recording is no longer available.")
             }
+            if result.mode == .clean { try Self.validateBoundaryRepetitions(in: session, source: source, output: result.text) }
             try session.dictation?.recordings[index].stageTransform(source: source, result: result, context: context)
         }
         guard let metadata = dictationMetadata(handle) else { throw KeystormError.message("The saved output could not be reopened.") }

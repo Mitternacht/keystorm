@@ -406,16 +406,18 @@ enum DictationTransformPolicy {
         "keinerlei", "keinesfalls", "keineswegs"
     ]
 
+    static func isNegation(_ word: String) -> Bool {
+        englishNegations.contains(word) || germanNegations.contains(word) ||
+            word.hasSuffix("n't") || word.hasSuffix("n’t")
+    }
+
     private static func containsNegation(_ text: String) -> Bool {
         // "No. 5" abbreviates "number" and is not a negation. Only the capitalized abbreviation
         // directly before a digit qualifies; "No, 5 ..." and "no 5 ..." still count as negated.
         let numberAbbreviation = try! NSRegularExpression(pattern: #"(?<![\p{L}\p{M}\p{N}'’])No\.(?=\h*\p{N})"#)
         let prose = numberAbbreviation.stringByReplacingMatches(in: text,
             range: NSRange(location: 0, length: (text as NSString).length), withTemplate: " ")
-        return lexicalWords(in: prose, removingFillers: false).contains { word in
-            englishNegations.contains(word) || germanNegations.contains(word) ||
-                word.hasSuffix("n't") || word.hasSuffix("n’t")
-        }
+        return lexicalWords(in: prose, removingFillers: false).contains(where: isNegation)
     }
 
     /// Literals that a faithful EN<->DE translation copies unchanged. Unlike Clean's set this

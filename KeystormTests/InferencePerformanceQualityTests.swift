@@ -282,7 +282,9 @@ struct InferencePerformanceQualityTests {
                     if usesDrafts {
                         #expect(memory["transformSourceDraftVerifiedTokens", default: 0] > 0)
                         #expect(memory["transformSourceDraftRounds", default: 0] > 0)
-                        #expect(memory["transformSourceDraftRejectedRounds", default: 0] <= 1)
+                        let resumptions = memory["transformSourceDraftResumptions", default: 0]
+                        #expect(resumptions <= 1)
+                        #expect(memory["transformSourceDraftRejectedRounds", default: 0] <= 1 + resumptions)
                         #expect(memory["transformUncachedInputTokens", default: 129] <= 128)
                         #expect(memory["transformInputTokens", default: 1025] <= 1024)
                     } else {

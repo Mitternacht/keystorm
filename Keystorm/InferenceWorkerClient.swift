@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import os
 
 /// Parent-side metadata stays cheap. All model execution occurs in a restartable
 /// child of the same signed app; terminating a job cannot interrupt audio capture.
@@ -43,6 +44,8 @@ actor InferenceWorkerClient {
     private var lease: ModelResidencyLease
     private let residencyPolicy: @Sendable () -> ModelResidencyPolicy
     private let clock: @Sendable () -> ContinuousClock.Instant
+    private var defersPrewarmForPressure = false
+    private var latestPressureEvent: UInt64 = 0
     private var memoryPressureSource: (any DispatchSourceMemoryPressure)?
     /// Set by critical memory pressure during a job: the worker leaves as soon as that job ends.
     private var unloadWhenIdle = false
@@ -121,6 +124,7 @@ actor InferenceWorkerClient {
     /// speech model for it. Cancelling an in-flight warm-up abandons it like any job: it still finishes loading
     /// in the worker, and only one that outlives `abandonGrace` ends the worker.
     func prewarmText() async -> TextPrewarmOutcome {
+        installMemoryPressureMonitor()
         let generation = shutdownGeneration
         guard !Task.isCancelled else { return .cancelled }
         if let stopping { await stopping.value }
@@ -129,7 +133,13 @@ actor InferenceWorkerClient {
         // Shutdown or an install may have overtaken the on-disk model check.
         guard generation == shutdownGeneration, !Task.isCancelled else { return .cancelled }
         guard installsInProgress == 0 else { return .installing }
-        if worker?.process.isRunning == true, lastWorkerMemory["textModelLoaded"] == 1 { return .alreadyResident }
+        let resident = worker?.process.isRunning == true && lastWorkerMemory["textModelLoaded"] == 1
+        let releasing = pending.values.contains { $0.operation == .releaseText }
+        if let deferral = Self.prewarmDeferral(underPressure: defersPrewarmForPressure,
+                                              releasing: releasing, resident: resident) {
+            if deferral == .alreadyResident { scheduleIdleRelease() }
+            return deferral
+        }
         guard pending.isEmpty, warmupSpeech == nil, !provisionalOnly else { return .busy }
         phase = .text
         // Creating a client allocates no process. Only a visible dictation can start its
@@ -147,6 +157,12 @@ actor InferenceWorkerClient {
         }
         if warmupSpeech === speech { retireWarmupSpeech() }
         return outcome
+    }
+
+    nonisolated static func prewarmDeferral(underPressure: Bool, releasing: Bool, resident: Bool) -> TextPrewarmOutcome? {
+        if underPressure { return .memoryPressure }
+        if releasing { return .releasing }
+        return resident ? .alreadyResident : nil
     }
 
     /// Returns nil when the warm-up finished between the HUD's observation and this call.
@@ -670,18 +686,27 @@ actor InferenceWorkerClient {
     /// asks apps to shrink, and the worker holds several gigabytes of model weights.
     private func installMemoryPressureMonitor() {
         guard memoryPressureSource == nil else { return }
-        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical],
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical],
                                                              queue: .global(qos: .utility))
+        let sequence = OSAllocatedUnfairLock(initialState: UInt64(0))
         source.setEventHandler { [weak self, source] in
-            let pressure: ModelMemoryPressure = source.data.contains(.critical) ? .critical : .warning
-            Task { [weak self] in await self?.handleMemoryPressure(pressure) }
+            let order = sequence.withLock { value in
+                value += 1
+                return value
+            }
+            let events = source.data
+            let pressure: ModelMemoryPressure? = events.contains(.critical) ? .critical : (events.contains(.warning) ? .warning : nil)
+            Task { [weak self] in await self?.handleMemoryPressure(pressure, sequence: order) }
         }
         source.resume()
         memoryPressureSource = source
     }
 
-    private func handleMemoryPressure(_ pressure: ModelMemoryPressure) async {
-        guard worker != nil else { return }
+    private func handleMemoryPressure(_ pressure: ModelMemoryPressure?, sequence: UInt64) async {
+        guard sequence > latestPressureEvent else { return }
+        latestPressureEvent = sequence
+        defersPrewarmForPressure = pressure != nil
+        guard let pressure, worker != nil else { return }
         if pressure == .critical { retireWarmupSpeech() }
         // A job nobody waits for anymore never holds off an unload the system asked for.
         switch lease.action(for: pressure, hasPendingJob: pending.values.contains { !$0.abandoned }, at: clock()) {
@@ -695,8 +720,8 @@ actor InferenceWorkerClient {
     }
 
     #if DEBUG
-    func simulateMemoryPressureForTesting(_ pressure: ModelMemoryPressure) async {
-        await handleMemoryPressure(pressure)
+    func simulateMemoryPressureForTesting(_ pressure: ModelMemoryPressure?, sequence: UInt64? = nil) async {
+        await handleMemoryPressure(pressure, sequence: sequence ?? latestPressureEvent + 1)
     }
     #endif
 

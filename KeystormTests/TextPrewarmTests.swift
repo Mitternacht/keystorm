@@ -30,6 +30,26 @@ struct TextPrewarmTests {
         #expect(!controller.claim(epoch: email))
     }
 
+    @Test("An unloading worker permits one later attempt in the same live epoch")
+    func retryDuringReleaseIsBounded() {
+        let controller = TextPrewarmController { .loaded }
+        let epoch = UUID()
+        controller.arm(epoch: epoch, mode: .clean, textModelInstalled: true)
+        #expect(controller.claim(epoch: epoch))
+        controller.retryAfterRelease(epoch: epoch)
+        #expect(controller.claim(epoch: epoch))
+        controller.retryAfterRelease(epoch: epoch)
+        #expect(!controller.claim(epoch: epoch))
+        let next = UUID()
+        controller.arm(epoch: next, mode: .clean, textModelInstalled: true)
+        controller.retryAfterRelease(epoch: epoch)
+        #expect(!controller.claim(epoch: epoch))
+        #expect(controller.claim(epoch: next))
+        controller.disarm()
+        controller.retryAfterRelease(epoch: next)
+        #expect(!controller.claim(epoch: next))
+    }
+
     @Test("A run reports its outcome, and only a load it performed is a timing sample",
           arguments: TextPrewarmOutcome.allCases)
     func runReportsOutcome(_ outcome: TextPrewarmOutcome) async throws {

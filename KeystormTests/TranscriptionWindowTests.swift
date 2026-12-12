@@ -67,7 +67,7 @@ struct TranscriptionWindowTests {
         #expect(WorkspaceModel.shortDictationWindow(short, pending: short) == short)
         #expect(WorkspaceModel.shortDictationWindow(short, pending: [short[1]]) == nil)
         let atLimit = adjacentSegments(count: 3, frames: 240_000)
-        #expect(WorkspaceModel.shortDictationWindow(atLimit, pending: atLimit) == nil)
+        #expect(WorkspaceModel.shortDictationWindow(atLimit, pending: atLimit) == atLimit)
 
         var interrupted = short
         interrupted[1].intervalID = UUID()
@@ -75,6 +75,39 @@ struct TranscriptionWindowTests {
         interrupted = short
         interrupted[1].startTime += 0.02
         #expect(WorkspaceModel.shortDictationWindow(interrupted, pending: interrupted) == nil)
+    }
+
+    @Test("An exactly 15 second 48 kHz source can share only a decode that kept every resampled frame")
+    func exactLimitRequiresDecodedCoverage() {
+        let segments = adjacentSegments(count: 3, frames: 240_000)
+        #expect(WorkspaceModel.shortDictationWindow(segments, pending: segments) == segments)
+        let transcript = TranscriptRevision(rawText: "speech", text: "speech")
+        var output = SpeechWindowResult(transcript: transcript, words: [])
+        #expect(!output.coversWholeWindow)
+        output.omittedInputSamples = 1
+        #expect(!output.coversWholeWindow)
+        output.omittedInputSamples = 0
+        #expect(output.coversWholeWindow)
+        var resumed = segments
+        resumed[2].intervalID = UUID()
+        #expect(WorkspaceModel.shortDictationWindow(resumed, pending: resumed) == nil)
+        #expect(WorkspaceModel.transcriptionWindow(for: resumed[1], in: resumed)?.hasRightContext == false)
+    }
+
+    @Test("Two cores using one verified decode persist different transcript identities")
+    func sharedDecodeIssuesDistinctRevisions() {
+        let segments = adjacentSegments(count: 2, frames: 240_000)
+        let configuration = UUID()
+        let decoded = TranscriptRevision(rawText: "one two", text: "one two",
+            segmentIDs: segments.map(\.id), startTime: 0, endTime: 10, configurationID: configuration)
+        let window = SpeechWindowResult(transcript: decoded, words: [], omittedInputSamples: 0)
+        let revisions = segments.map { window.revision(owning: $0) }
+        #expect(Set(revisions.map(\.id)).count == segments.count)
+        #expect(!revisions.contains(where: { $0.id == decoded.id }))
+        #expect(revisions.map(\.segmentIDs) == segments.map { [$0.id] })
+        #expect(revisions.map(\.startTime) == segments.map(\.startTime))
+        #expect(revisions.map(\.endTime) == segments.map(\.endTime))
+        #expect(revisions.allSatisfy { $0.configurationID == configuration })
     }
 
     private func adjacentSegments(count: Int, frames: Int64) -> [AudioSegment] {

@@ -62,6 +62,37 @@ struct SourceDraftGenerationTests {
         #expect(fixture.trace.authoritativePoison.isEmpty)
     }
 
+    @Test("A single realigned block after a rejection retains the serial token and cache history")
+    func alignedResumption() throws {
+        let control = try DraftLoopFixture(corruptProposalPosition: 2)
+        let baseline = try control.run(adaptive: true)
+        let candidate = try DraftLoopFixture(corruptProposalPosition: 2)
+        let initialMask = try candidate.constraint.computeMask()
+        let result = try candidate.run(adaptive: true, resumeAfterAlignment: true)
+        #expect(candidate.trace.tokens == control.trace.tokens)
+        #expect(candidate.trace.output == control.trace.output)
+        #expect(result.counters.verifiedDraftTokens > baseline.counters.verifiedDraftTokens)
+        #expect(result.counters.draftRounds == baseline.counters.draftRounds + 1)
+        #expect(result.counters.rejectedRounds == 1)
+        #expect(candidate.trace.authoritativePoison.isEmpty)
+        #expect(candidate.trace.recurrentErrors.isEmpty)
+        #expect(candidate.trace.unrelatedMutations.isEmpty)
+        try candidate.constraint.rollback(Int32(result.acceptedTokens))
+        #expect(try candidate.constraint.computeMask().mask == initialMask.mask)
+    }
+
+    @Test("A failed aligned block leaves the remaining generation serial")
+    func secondRejectionIsFinal() throws {
+        let fixture = try DraftLoopFixture(corruptProposalPosition: 2, additionalCorruption: 10)
+        let result = try fixture.run(adaptive: true, resumeAfterAlignment: true)
+        #expect(result.counters.alignedResumptions == 1)
+        #expect(result.counters.rejectedRounds == 2)
+        #expect(result.counters.draftRounds == 2)
+        #expect(fixture.trace.tokens == fixture.expectedTokens)
+        #expect(fixture.trace.authoritativePoison.isEmpty)
+        #expect(fixture.trace.recurrentErrors.isEmpty)
+    }
+
     @Test("Adaptive cutoff leaves fully accepted drafts enabled", arguments: [8, 16])
     func adaptiveFullAcceptance(width: Int) throws {
         let fixture = try DraftLoopFixture()
@@ -175,6 +206,7 @@ struct SourceDraftGenerationTests {
         #expect(drafts.proposal(after: [1, 7, 8], maximum: 2, vocabSize: 100, forbidden: []) == [40, 41])
         #expect(drafts.proposal(after: [7, 8], maximum: 1, vocabSize: 100, forbidden: []) == [30])
         #expect(drafts.proposal(after: [78], maximum: 2, vocabSize: 100, forbidden: []).isEmpty)
+        #expect(drafts.proposal(after: [9, 8], maximum: 3, vocabSize: 100, forbidden: [], minimumMatch: 2).isEmpty)
         #expect(drafts.proposal(after: [1, 7, 8], maximum: 2, vocabSize: 100, forbidden: [40]) == [50, 51])
         let stops = SourceDraftGeneration.Drafts(tokenSequences: [[1, 99, 3], [1, -1, 3]])
         #expect(stops.proposal(after: [1], maximum: 4, vocabSize: 100, forbidden: [99]).isEmpty)
@@ -220,7 +252,8 @@ private final class DraftLoopFixture {
     let context: ModelContext
     let drafts: SourceDraftGeneration.Drafts
 
-    init(corruptProposalPosition: Int? = nil, preparedLogits: Bool = false, prefixCount: Int = 0,
+    init(corruptProposalPosition: Int? = nil, additionalCorruption: Int? = nil,
+         preparedLogits: Bool = false, prefixCount: Int = 0,
          nonNilState: Bool = false, unsupportedCache: Bool = false) throws {
         prompt = tokenizer.encode(text: " ", addSpecialTokens: false)
         let grammar = try GrammarTokenizer(vocab: tokenizer.vocabulary, vocabType: .raw,
@@ -229,7 +262,9 @@ private final class DraftLoopFixture {
             jsonSchema: #"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"],"additionalProperties":false}"#,
             fastForward: false, hostTokenizer: tokenizer)
         var proposed = tokenizer.encode(text: expected, addSpecialTokens: false)
-        if let corruptProposalPosition { proposed[1 + corruptProposalPosition] = tokenizer.convertTokenToId("?")! }
+        for position in [corruptProposalPosition, additionalCorruption].compactMap({ $0 }) {
+            proposed[1 + position] = tokenizer.convertTokenToId("?")!
+        }
         drafts = SourceDraftGeneration.Drafts(tokenSequences: [proposed])
         let model = DraftLoopModel(tokenizer: tokenizer, expected: expected, trace: trace,
             preparedLogits: preparedLogits, prefixCount: prefixCount,
@@ -239,10 +274,11 @@ private final class DraftLoopFixture {
     }
 
     func run(width: Int = 8, limit: Int = 64, cacheBytes: UInt64 = 128 * 1_024 * 1_024,
-             adaptive: Bool = false, emit: ((String) -> Bool)? = nil) throws -> SourceDraftGeneration.Result {
+             adaptive: Bool = false, resumeAfterAlignment: Bool = false, emit: ((String) -> Bool)? = nil) throws -> SourceDraftGeneration.Result {
         try SourceDraftGeneration.run(input: LMInput(tokens: MLXArray(prompt)), context: context,
             constraint: constraint, maxTokens: limit, vocabSize: tokenizer.vocabulary.count,
             drafts: drafts, maximumDraftTokens: width, stopDraftingAfterRejection: adaptive,
+            resumeAfterAlignment: resumeAfterAlignment,
             maximumCacheBytes: cacheBytes, measurePhases: true,
             recordToken: { token, origin in self.trace.tokens.append(token); self.trace.origins.append(origin) }) {
                 self.trace.output += $0

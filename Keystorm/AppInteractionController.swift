@@ -396,6 +396,7 @@ final class AppInteractionController {
         await hold?.shutdown()
         await legacyRecordingTask?.value
         await dictation?.waitUntilSettled()
+        await dictation?.waitForClipboardRestoration()
     }
 
     func readSelectedSection() {

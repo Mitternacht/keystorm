@@ -13,6 +13,10 @@ nonisolated enum TextPrewarmOutcome: String, Codable, CaseIterable, Sendable {
     case installing
     /// Another worker job was running. Warming never queues behind or interrupts it.
     case busy
+    /// The last resident snapshot is being invalidated by an in-flight unload.
+    case releasing
+    /// The system has asked for memory back. Only user-requested inference may load weights.
+    case memoryPressure
     /// Loading failed, for example without headroom to keep it beside the speech model.
     case failed
     case cancelled
@@ -20,6 +24,8 @@ nonisolated enum TextPrewarmOutcome: String, Codable, CaseIterable, Sendable {
 
 /// Fixed prewarm parameters shared by the client, the workspace and the metrics report.
 nonisolated enum TextPrewarmPolicy {
+    /// Give a visible dictation its first speech decode before prewarming a cold text model.
+    static let maximumPreviewLeadSeconds = 0.6
     /// Runtime metric for a load this prewarm performed. Other outcomes did no model work.
     static let metricKind = "text.prewarm"
     /// Runtime metric for how long Finish waited for speech or prewarm work already in flight.
@@ -57,6 +63,7 @@ final class TextPrewarmController {
 
     private let prewarm: Prewarm
     private var armedEpoch: UUID?
+    private var releaseRetryEpoch: UUID?
     private(set) var isRunning = false
     private(set) var lastRun: TextPrewarmRun?
 
@@ -67,9 +74,20 @@ final class TextPrewarmController {
     /// Arms exactly one prewarm for this capture when its Finish will run the text model.
     func arm(epoch: UUID, mode: DictationQuickMode, textModelInstalled: Bool) {
         armedEpoch = TextPrewarmPolicy.warmsText(for: mode, textModelInstalled: textModelInstalled) ? epoch : nil
+        releaseRetryEpoch = armedEpoch
     }
 
-    func disarm() { armedEpoch = nil }
+    func disarm() {
+        armedEpoch = nil
+        releaseRetryEpoch = nil
+    }
+
+    /// The next normal preview cycle can try once after a collision with idle unloading.
+    func retryAfterRelease(epoch: UUID) {
+        guard releaseRetryEpoch == epoch else { return }
+        releaseRetryEpoch = nil
+        armedEpoch = epoch
+    }
 
     func isArmed(for epoch: UUID) -> Bool { armedEpoch == epoch && !isRunning }
 

@@ -162,7 +162,7 @@ struct LivePreviewPacingTests {
         #expect(LivePreviewPacing.interval(sequence: 1, lastDecode: .milliseconds(120),
             decodedSamples: 12_800, isDictation: true) == .milliseconds(400))
         #expect(LivePreviewPacing.interval(sequence: 10, lastDecode: .milliseconds(120),
-            decodedSamples: 192_000, isDictation: true) == .milliseconds(400))
+            decodedSamples: 192_000, isDictation: true) == .milliseconds(550))
         #expect(LivePreviewPacing.interval(sequence: 2, lastDecode: .seconds(1), isDictation: true) == .seconds(2))
         #expect(LivePreviewPacing.interval(sequence: 2, lastDecode: .milliseconds(90),
             decodedSamples: 192_000, isDictation: true, recovering: true) == .milliseconds(180))

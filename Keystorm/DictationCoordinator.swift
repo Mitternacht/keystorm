@@ -655,7 +655,7 @@ final class DictationCoordinator {
                         target.descriptor.appName + "…"
                     // Exclusions as they are now: an app or website blocked during the recording is never written to.
                     let receipt = await self.deliveryService.deliver(output.text, to: target, deliveryID: requestID,
-                                                                     exclusions: self.preferences.userExclusions)
+                                                                     currentExclusions: { self.preferences.userExclusions })
                     let status: DictationDeliveryState
                     switch receipt.outcome {
                     case .confirmed: status = .inserted
@@ -1306,6 +1306,11 @@ final class DictationCoordinator {
 
     func requestAccessibilityPermission() { deliveryService.requestAccessibilityPermission() }
     func openAccessibilitySettings() { deliveryService.openAccessibilitySettings() }
+
+    /// Let a confirmed paste restore its clipboard before the process exits.
+    func waitForClipboardRestoration() async {
+        await deliveryService.waitForClipboardRestoration()
+    }
 
     /// Explicit test/termination join; UI actions never overlap another transition.
     func waitUntilSettled() async {

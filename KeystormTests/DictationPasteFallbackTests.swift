@@ -270,6 +270,7 @@ struct DictationPasteFallbackTests {
         #expect(clock.sleeps.count == 2)
         #expect(adapter.manualAccessibilityWrites.isEmpty)
         let receipt = await service.deliver("Hallo", to: target, deliveryID: UUID())
+        await service.waitForClipboardRestoration()
         #expect(receipt.outcome == .pasted)
         #expect(adapter.performCount == 1)
         #expect(adapter.pasteOperation?.restoreCount == 1)
@@ -892,6 +893,7 @@ struct DictationPasteFallbackTests {
         let receipt = await service.deliver("Hallo", to: try await readyTarget(service), deliveryID: UUID())
         #expect(receipt.outcome == .pasted)
         #expect(receipt.message == "Pasted into Notes.")
+        await service.waitForClipboardRestoration()
         #expect(adapter.performCount == 1)
         #expect(adapter.pasteOperation?.restoreCount == 1)
         #expect(adapter.pasteOperation?.leaveCount == 0)
@@ -1049,6 +1051,7 @@ struct DictationPasteFallbackTests {
         let receipt = await service.deliver(text, to: try await readyTarget(service), deliveryID: UUID())
         #expect(receipt.outcome == .pasted)
         #expect(adapter.leaseOperation?.pastedText == text)
+        await service.waitForClipboardRestoration()
         #expect(adapter.performCount == 1)
         pasteboard.expectOriginal()
     }
@@ -1098,6 +1101,7 @@ struct DictationPasteFallbackTests {
         let receipt = await service.deliver(text, to: try await readyTarget(service), deliveryID: UUID())
         #expect(receipt.outcome == .pasted)
         #expect(adapter.leaseOperation?.pastedText == text)
+        await service.waitForClipboardRestoration()
         pasteboard.expectOriginal()
     }
 
@@ -1150,6 +1154,90 @@ struct DictationPasteFallbackTests {
         #expect(pasteboard.board.data(forType: PrivatePasteboard.customType) == nil)
     }
 
+    @Test("Two confirmed pastes return before restoration and preserve the original clipboard")
+    func consecutiveConfirmedPastesDeferRestoration() async throws {
+        let board = PrivatePasteboard()
+        defer { board.release() }
+        board.writeOriginal()
+        let adapter = PasteFallbackTestAdapter()
+        adapter.leasePasteboard = board.board
+        let service = makeService(adapter, timing: .standard)
+        var insertedAt: ContinuousClock.Instant?
+        adapter.onLeasePerform = { _ in insertedAt = .now }
+        let target = try await readyTarget(service)
+        let start = ContinuousClock.now
+        let first = await service.deliver("first", to: target, deliveryID: UUID())
+        let ready = ContinuousClock.now
+        #expect(first.outcome == .pasted)
+        let visible = try #require(insertedAt)
+        print("PRIVATE_PASTE insertion_ms", start.duration(to: visible) / .milliseconds(1),
+              "receipt_ms", start.duration(to: ready) / .milliseconds(1))
+        board.expectStagedResult("first")
+        let second = await service.deliver("second", to: try await readyTarget(service), deliveryID: UUID())
+        #expect(second.outcome == .pasted)
+        board.expectStagedResult(try #require(adapter.preparedTexts.last))
+        await service.waitForClipboardRestoration()
+        board.expectOriginal()
+        #expect(adapter.preparedTexts.count == 2 && adapter.snapshotReads == 0)
+    }
+
+    @Test("An exclusion added during the previous clipboard lease prevents staging the next paste")
+    func exclusionsAfterClipboardJoin() async throws {
+        let adapter = PasteFallbackTestAdapter()
+        let service = makeService(adapter, timing: .standard)
+        #expect(await service.deliver("first", to: try await readyTarget(service), deliveryID: UUID()).outcome == .pasted)
+        let first = try #require(adapter.pasteOperation)
+        let target = try await readyTarget(service)
+        let receipt = await service.deliver("second", to: target, deliveryID: UUID(), currentExclusions: {
+            first.restoreCount == 0 ? .empty : DictationUserExclusions(applications: [adapter.app.bundleIdentifier])
+        })
+        #expect(receipt.outcome == .failed)
+        #expect(adapter.fallbackPreparations == 1)
+    }
+
+    @Test("An app excluded during clipboard staging receives no paste event")
+    func exclusionsAfterClipboardStaging() async throws {
+        let adapter = PasteFallbackTestAdapter()
+        let service = makeService(adapter)
+        var exclusions = DictationUserExclusions.empty
+        adapter.onPrepare = { exclusions = DictationUserExclusions(applications: [adapter.app.bundleIdentifier]) }
+        let receipt = await service.deliver("protected", to: try await readyTarget(service),
+            deliveryID: UUID(), currentExclusions: { exclusions })
+        #expect(receipt.outcome == .failed)
+        #expect(adapter.performCount == 0)
+        #expect(adapter.pasteOperation?.restoreCount == 1)
+    }
+
+    @Test("A copy made while restoration items are rebuilt survives the final ownership check")
+    func copyDuringClipboardRestorationSurvives() throws {
+        let board = PrivatePasteboard()
+        defer { board.release() }
+        board.writeOriginal()
+        let lease = try #require(DictationClipboardLease(text: "result", pasteboard: board.board))
+        lease.beforeRestoreCommitForTesting = {
+            board.board.clearContents()
+            board.board.setString("new copy", forType: .string)
+        }
+        lease.restoreIfOwned()
+        #expect(board.board.string(forType: .string) == "new copy")
+    }
+
+    @Test("A copy made after confirmation survives delayed restoration")
+    func copyAfterConfirmedPasteSurvives() async throws {
+        let board = PrivatePasteboard()
+        defer { board.release() }
+        board.writeOriginal()
+        let adapter = PasteFallbackTestAdapter()
+        adapter.leasePasteboard = board.board
+        let service = makeService(adapter, timing: .standard)
+        #expect(await service.deliver("hello", to: try await readyTarget(service), deliveryID: UUID()).outcome == .pasted)
+        board.expectStagedResult("hello")
+        board.board.clearContents()
+        board.board.setString("new copy", forType: .string)
+        await service.waitForClipboardRestoration()
+        #expect(board.board.string(forType: .string) == "new copy")
+    }
+
     @Test("An early clipboard reader cannot confirm a paste before a slow destination reads it")
     func earlyClipboardReadLeavesTextForSlowDestination() async throws {
         let pasteboard = PrivatePasteboard()
@@ -1199,6 +1287,7 @@ struct DictationPasteFallbackTests {
             settleDelay: .milliseconds(5), pollInterval: .milliseconds(5)))
         let receipt = await service.deliver(text, to: try await readyTarget(service), deliveryID: UUID())
         #expect(await destination?.value == text)
+        await service.waitForClipboardRestoration()
         #expect(receipt.outcome == .pasted)
         #expect(service.canUndoLastInsertion)
         #expect(adapter.performCount == 1)
@@ -1363,6 +1452,45 @@ struct DictationPasteFallbackTests {
         let saved = backend.deliveries.map(\.state)
         #expect(saved == [.pending, .pasted])
         #expect(backend.deliveries.last?.targetLabel == "Notes")
+    }
+
+    @Test("The coordinator can start another recording while a confirmed clipboard lease settles")
+    func readyDuringClipboardSettlement() async throws {
+        let board = PrivatePasteboard()
+        defer { board.release() }
+        board.writeOriginal()
+        let adapter = PasteFallbackTestAdapter()
+        adapter.leasePasteboard = board.board
+        var insertion: ContinuousClock.Instant?
+        adapter.onLeasePerform = { _ in insertion = .now }
+        let backend = PasteFallbackRecordingBackend()
+        let service = makeService(adapter, timing: .standard)
+        let coordinator = DictationCoordinator(backend: backend, delivery: service)
+        coordinator.pasteboard = board.board
+        coordinator.toggle()
+        await coordinator.waitUntilSettled()
+        try #require(coordinator.state == .recording)
+        let finish = ContinuousClock.now
+        coordinator.finish()
+        await coordinator.waitUntilSettled()
+        let ready = ContinuousClock.now
+        try #require(coordinator.state == .ready)
+        let inserted = try #require(insertion)
+        let milliseconds = [
+            "receiverInsertion": finish.duration(to: inserted) / .milliseconds(1),
+            "coordinatorReady": finish.duration(to: ready) / .milliseconds(1)
+        ]
+        let timing = try JSONEncoder().encode(milliseconds)
+        Attachment.record(timing, named: "private-paste-milliseconds.json")
+        print("PRIVATE_COORDINATOR", String(decoding: timing, as: UTF8.self))
+        #expect(backend.deliveries.map(\.state) == [.pending, .pasted])
+        board.expectStagedResult(try #require(adapter.preparedTexts.last))
+        coordinator.toggle()
+        await coordinator.waitUntilSettled()
+        #expect(coordinator.state == .recording)
+        await service.waitForClipboardRestoration()
+        board.expectOriginal()
+        coordinator.cancelForShutdown()
     }
 
     @Test func `A paste that fails for another reason keeps Copy when not inserted`() async throws {

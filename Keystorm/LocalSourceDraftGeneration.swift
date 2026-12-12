@@ -16,6 +16,7 @@ nonisolated enum SourceDraftGeneration {
     }
     struct Metrics: Codable, Sendable {
         var prefillMicroseconds: UInt64 = 0
+        var firstEvaluationMicroseconds: UInt64 = 0
         var lookupMicroseconds: UInt64 = 0
         var copyMicroseconds: UInt64 = 0
         var verificationForwardMicroseconds: UInt64 = 0
@@ -34,6 +35,7 @@ nonisolated enum SourceDraftGeneration {
         var rejectedRounds = 0
         var rejectedPositions: [Int: Int] = [:]
         var replayTokens = 0
+        var alignedResumptions = 0
         var draftingStoppedAfterRejection = false
         var draftingStoppedAtGeneratedToken: Int?
         var serialTokensAfterCutoff = 0
@@ -51,10 +53,13 @@ nonisolated enum SourceDraftGeneration {
     }
     /// Cheap per-run evidence remains available when phase clocks are disabled.
     struct Counters: Codable, Sendable {
+        let prefillMicroseconds: UInt64
+        let firstEvaluationMicroseconds: UInt64
         let draftRounds: Int
         let proposedTokens: Int
         let verifiedDraftTokens: Int
         let rejectedRounds: Int
+        let alignedResumptions: Int
         let draftingStoppedAfterRejection: Bool
         let serialTokensAfterCutoff: Int
         let peakObservedCacheBackingBytes: UInt64
@@ -84,10 +89,11 @@ nonisolated enum SourceDraftGeneration {
         /// Explicit token fixtures let tests cover token boundaries and ambiguous repeated text.
         init(tokenSequences: [[Int]]) { self.tokenSequences = tokenSequences }
 
-        func proposal(after history: [Int], maximum: Int, vocabSize: Int, forbidden: Set<Int>) -> [Int] {
-            guard maximum > 0, !history.isEmpty else { return [] }
+        func proposal(after history: [Int], maximum: Int, vocabSize: Int, forbidden: Set<Int>,
+                      minimumMatch: Int = 1) -> [Int] {
+            guard maximum > 0, (1...8).contains(minimumMatch), history.count >= minimumMatch else { return [] }
             // Token-space matching, never substring splicing or decode/re-encode across a boundary.
-            for width in stride(from: min(8, history.count), through: 1, by: -1) {
+            for width in stride(from: min(8, history.count), through: minimumMatch, by: -1) {
                 let suffix = history.suffix(width)
                 for sequence in tokenSequences where sequence.count > width {
                     for end in width..<sequence.count {
@@ -105,7 +111,7 @@ nonisolated enum SourceDraftGeneration {
     static func run(
         input: LMInput, context: ModelContext, constraint: GrammarConstraint,
         maxTokens: Int, vocabSize: Int, drafts: Drafts, maximumDraftTokens: Int = 8,
-        stopDraftingAfterRejection: Bool = false,
+        stopDraftingAfterRejection: Bool = false, resumeAfterAlignment: Bool = false,
         maximumCacheBytes: UInt64 = 128 * 1_024 * 1_024,
         measurePhases: Bool = false,
         recordToken: ((Int, TokenOrigin) -> Void)? = nil,
@@ -139,7 +145,7 @@ nonisolated enum SourceDraftGeneration {
             return bytes
         }
         _ = try cacheBytes(caches)
-        let prefillStart: ContinuousClock.Instant? = measurePhases ? .now : nil
+        let prefillStart = ContinuousClock.now
         var logits: MLXArray
         switch try model.prepare(input, cache: caches, state: nil,
                                  prefill: .init(stepSize: PrefillParameters.defaultStepSize)) {
@@ -153,8 +159,11 @@ nonisolated enum SourceDraftGeneration {
             guard output.state == nil else { throw Failure.unsupportedModelState }
             logits = output.logits
         }
+        let evaluationStart = ContinuousClock.now
         eval(logits)
-        if let prefillStart { metrics.prefillMicroseconds = micros(prefillStart.duration(to: .now)) }
+        let prefillEnd = ContinuousClock.now
+        metrics.firstEvaluationMicroseconds = micros(evaluationStart.duration(to: prefillEnd))
+        metrics.prefillMicroseconds = micros(prefillStart.duration(to: prefillEnd))
         guard logits.ndim == 3, logits.dim(0) == 1, logits.dim(1) > 0, logits.dim(2) >= vocabSize else {
             throw Failure.invalidModelOutput
         }
@@ -246,9 +255,25 @@ nonisolated enum SourceDraftGeneration {
             if try commit(first, origin: .sampled) { finished = true; break }
             guard generated < maxTokens else { throw Failure.incompleteOutput }
             let lookupStart: ContinuousClock.Instant? = measurePhases ? .now : nil
-            let proposed = drafts.proposal(after: recent,
-                maximum: draftingEnabled ? min(maximumDraftTokens, maxTokens - generated) : 0,
-                vocabSize: vocabSize, forbidden: forbidden)
+            let width = min(maximumDraftTokens, maxTokens - generated)
+            var proposed: [Int] = []
+            if draftingEnabled {
+                proposed = drafts.proposal(after: recent, maximum: width, vocabSize: vocabSize, forbidden: forbidden)
+            } else if resumeAfterAlignment, metrics.alignedResumptions == 0,
+                      let cutoff = metrics.draftingStoppedAtGeneratedToken {
+                // Seek alignment in the next 12 sampled tokens. A fresh two-token match
+                // permits just one more verified block, even if it is fully accepted.
+                let distance = generated - cutoff
+                if (2...12).contains(distance) {
+                    let sampled = Array(recent.suffix(distance))
+                    let block = drafts.proposal(after: sampled, maximum: width,
+                        vocabSize: vocabSize, forbidden: forbidden, minimumMatch: 2)
+                    if block.count >= 3 {
+                        proposed = block
+                        metrics.alignedResumptions += 1
+                    }
+                }
+            }
             if let lookupStart { metrics.lookupMicroseconds += micros(lookupStart.duration(to: .now)) }
             guard !proposed.isEmpty else {
                 let start: ContinuousClock.Instant? = measurePhases ? .now : nil
@@ -290,7 +315,7 @@ nonisolated enum SourceDraftGeneration {
                 guard actual == candidate else {
                     metrics.rejectedRounds += 1
                     metrics.rejectedPositions[position, default: 0] += 1
-                    if stopDraftingAfterRejection {
+                    if stopDraftingAfterRejection && draftingEnabled {
                         draftingEnabled = false
                         metrics.draftingStoppedAfterRejection = true
                         metrics.draftingStoppedAtGeneratedToken = generated
@@ -316,8 +341,11 @@ nonisolated enum SourceDraftGeneration {
         try Task.checkCancellation()
         guard finished else { throw Failure.incompleteOutput }
         if let tail = detokenizer.finish(), !tail.isEmpty, !emit(tail) { throw Failure.consumerStopped }
-        let counters = Counters(draftRounds: metrics.draftRounds, proposedTokens: metrics.proposedTokens,
+        let counters = Counters(prefillMicroseconds: metrics.prefillMicroseconds,
+            firstEvaluationMicroseconds: metrics.firstEvaluationMicroseconds,
+            draftRounds: metrics.draftRounds, proposedTokens: metrics.proposedTokens,
             verifiedDraftTokens: metrics.verifiedDraftTokens, rejectedRounds: metrics.rejectedRounds,
+            alignedResumptions: metrics.alignedResumptions,
             draftingStoppedAfterRejection: metrics.draftingStoppedAfterRejection,
             serialTokensAfterCutoff: metrics.serialTokensAfterCutoff,
             peakObservedCacheBackingBytes: metrics.peakObservedCacheBackingBytes,

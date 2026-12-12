@@ -16,7 +16,7 @@ nonisolated enum LivePreviewPacing {
         if isDictation {
             // A recovery may replay the whole ring. Pace the next spoken words by actual
             // worker occupancy; charging half the replay's audio length freezes the HUD.
-            let cadence: Duration = recovering ? .milliseconds(150) : max(.milliseconds(300), min(.milliseconds(400), audioInterval))
+            let cadence: Duration = recovering ? .milliseconds(150) : max(.milliseconds(300), min(.milliseconds(550), audioInterval))
             return max(cadence, workerInterval)
         }
         return max(steadyInterval, audioInterval, workerInterval)
@@ -69,6 +69,8 @@ nonisolated struct IncrementalPreviewTranscript {
     private var recovery = Recovery.normal
     var needsDictationRetry: Bool { isDictation && recovery != .normal }
     private var lastWasSilent = false
+    private var pendingRevisions: [TimedSpeechWord] = []
+    private var deferredPeriod: TimedSpeechWord?
 
     init(isDictation: Bool = false) { self.isDictation = isDictation }
 
@@ -101,12 +103,15 @@ nonisolated struct IncrementalPreviewTranscript {
         let full = Plan(window: window, originalStart: window.startTime, replaceFrom: window.startTime,
                         prefix: continuous ? absoluteWords.filter { $0.endTime < window.startTime } : [], overlap: [])
         guard continuous, recovery != .full else { return full }
-        let boundary = min(endTime, window.endTime - (recovery == .wider ? 1.45 : 0.45))
+        // A word at the preceding crop's acoustic edge may still be a partial word.
+        let wider = recovery == .wider
+        let boundary = min(endTime - 0.16, window.endTime - (wider ? 1.45 : 0.45))
         if canReuse, let index = absoluteWords.lastIndex(where: { $0.startTime >= window.startTime &&
             $0.startTime < boundary && $0.endTime <= boundary }) {
             let anchor = absoluteWords[index]
-            let start = max(window.startTime, anchor.startTime - 0.30)
-            if window.endTime - start <= (recovery == .wider ? 3.2 : 1.9) {
+            // A failed splice gets more left context for independent confirmation.
+            let start = max(window.startTime, anchor.startTime - (wider ? 0.30 : 0.20))
+            if window.endTime - start <= 3.2 {
                 var plan = cropped(window, from: start, boundary: anchor.endTime, prefix: Array(absoluteWords[...index]))
                 plan.anchor = anchor
                 return plan
@@ -202,11 +207,54 @@ nonisolated struct IncrementalPreviewTranscript {
             }
             return nil
         }
-        let combined = completeTimings ? prefix + tail : []
+        var confirmedPeriod: TimedSpeechWord?
+        if isDictation && completeTimings && (intervalID != window.intervalID || sequence < window.sequence) {
+            let continuous = intervalID == window.intervalID && discontinuities == window.discontinuityCount &&
+                window.startTime <= endTime && window.endTime > endTime
+            if continuous {
+                // A rolling full decode can start late after a language switch. When
+                // the first reported sound matches, retain the earlier spoken words.
+                if !plan.isCropped, window.startTime > 0, let first = fresh.first,
+                   let match = Self.match(first, in: absoluteWords) {
+                    let beforeMatch = absoluteWords.prefix(match)
+                    // The ring can split the last sound before an aligned onset. The
+                    // missing beginning of that sound is outside the new audio.
+                    let splitWord = beforeMatch.last.map {
+                        $0.startTime < window.startTime && $0.endTime >= window.startTime && $0.endTime <= first.startTime
+                    } ?? false
+                    if first.startTime >= window.startTime + 0.30 || splitWord { prefix = Array(beforeMatch) }
+                }
+                tail = stabilizedTail(tail)
+                if let pending = deferredPeriod, let match = Self.match(pending, in: fresh), match + 1 < fresh.count {
+                    // A suffix anchor keeps the original word, but the next word now supplies
+                    // right context for the period removed at the previous acoustic edge.
+                    if fresh[match].word.lowercased() == pending.word.lowercased() + "." { confirmedPeriod = pending }
+                    deferredPeriod = nil
+                }
+            } else {
+                pendingRevisions.removeAll()
+                deferredPeriod = nil
+            }
+            // A short crop frequently invents an end-of-sentence stop on its last syllable.
+            // Wait for right context before rendering that stop on an ordinary word.
+            if let last = tail.last, last.endTime >= window.endTime - 0.4,
+               last.word.last == ".", last.word.dropLast().count > 2, last.word.dropLast().allSatisfy(\.isLetter),
+               last.word.dropLast().contains(where: \.isLowercase) {
+                let provisional = TimedSpeechWord(word: String(last.word.dropLast()),
+                    startTime: last.startTime, endTime: last.endTime)
+                deferredPeriod = provisional
+                tail[tail.count - 1] = provisional
+            }
+        }
+        var combined = completeTimings ? prefix + tail : []
+        if let confirmedPeriod, let index = Self.match(confirmedPeriod, in: combined), !combined[index].word.hasSuffix(".") {
+            let word = combined[index]
+            combined[index] = TimedSpeechWord(word: word.word + ".", startTime: word.startTime, endTime: word.endTime)
+        }
         var bounded = Array(combined.suffix(150))
         while bounded.reduce(0, { $0 + $1.word.count + 1 }) > 2_400 { bounded.removeFirst() }
-        let start = plan.prefix.isEmpty || !completeTimings ? window.startTime :
-            min(plan.originalStart, plan.prefix.first?.startTime ?? plan.originalStart)
+        let start = prefix.isEmpty || !completeTimings ? window.startTime :
+            min(plan.originalStart, prefix.first?.startTime ?? plan.originalStart)
         let rendered = completeTimings
             ? String(bounded.map(\.word).joined(separator: " ").suffix(2_400))
             : String(value.suffix(2_400))
@@ -228,19 +276,54 @@ nonisolated struct IncrementalPreviewTranscript {
         }, startTime: start, endTime: window.endTime)
     }
 
+    /// One disagreement about an older word must recur in another decode of its sound.
+    /// Keep newly spoken words and the previous acoustic edge immediately editable.
+    private mutating func stabilizedTail(_ fresh: [TimedSpeechWord]) -> [TimedSpeechWord] {
+        let old = absoluteWords.dropLast()
+        var pending: [TimedSpeechWord] = []
+        func overlaps(_ first: TimedSpeechWord, _ second: TimedSpeechWord) -> Bool {
+            let shared = min(first.endTime, second.endTime) - max(first.startTime, second.startTime)
+            return shared > 0 && shared >= max(first.endTime - first.startTime, second.endTime - second.startTime) * 0.55
+        }
+        let rendered = fresh.map { incoming in
+            guard incoming.endTime <= endTime - 0.22 else { return incoming }
+            let matches = old.filter { overlaps($0, incoming) }
+            guard matches.count == 1, let prior = matches.first, prior.word != incoming.word,
+                  Self.isMinorRevision(prior.word, incoming.word),
+                  fresh.lazy.filter({ overlaps($0, prior) }).prefix(2).count == 1,
+                  !pendingRevisions.contains(where: { $0.word == incoming.word && overlaps($0, incoming) }) else { return incoming }
+            pending.append(incoming)
+            return TimedSpeechWord(word: prior.word, startTime: incoming.startTime, endTime: incoming.endTime)
+        }
+        pendingRevisions = pending
+        return rendered
+    }
+
     private static func match(_ anchor: TimedSpeechWord, in fresh: [TimedSpeechWord]) -> Int? {
         // Sentence punctuation and case can change at the beginning of a short clip.
         // Keep internal punctuation, signs and decimal points significant.
-        func key(_ word: String) -> String {
-            String(word.reversed().drop(while: { ".,!?;:…".contains($0) }).reversed()).lowercased()
-        }
-        let expected = key(anchor.word)
+        let expected = wordKey(anchor.word)
         guard !expected.isEmpty else { return nil }
         let candidates = fresh.indices.filter { i in
             abs(fresh[i].startTime - anchor.startTime) <= 0.26 &&
-            abs(fresh[i].endTime - anchor.endTime) <= 0.32 && key(fresh[i].word) == expected
+            abs(fresh[i].endTime - anchor.endTime) <= 0.32 && wordKey(fresh[i].word) == expected
         }
         return candidates.count == 1 ? candidates[0] : nil
+    }
+
+    private static func wordKey(_ word: String) -> String {
+        String(word.reversed().drop(while: { ".,!?;:…".contains($0) }).reversed()).lowercased()
+    }
+
+    /// The recognizer can retime neighboring words as the crop grows. Only hold
+    /// case, punctuation or a single changed word ending at the same acoustic span.
+    private static func isMinorRevision(_ before: String, _ after: String) -> Bool {
+        let old = wordKey(before), new = wordKey(after)
+        if old == new { return true }
+        guard min(old.count, new.count) >= 4, abs(old.count - new.count) <= 1,
+              old.allSatisfy(\.isLetter), new.allSatisfy(\.isLetter) else { return false }
+        let sharedLength = max(old.count, new.count) - 1
+        return old.prefix(sharedLength) == new.prefix(sharedLength)
     }
 
     private static func normalized(_ text: String) -> String {

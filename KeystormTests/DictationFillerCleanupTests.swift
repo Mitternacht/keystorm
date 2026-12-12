@@ -36,6 +36,19 @@ struct DictationFillerCleanupTests {
         #expect(DictationFillerCleanup.apply(to: source) == expected)
     }
 
+    @Test(arguments: [
+        "Can we meet um zehn Uhr?",
+        "Can we meet um halb acht?",
+        "Can we meet um, halb acht?",
+        "I have to ask um Hilfe.",
+        "They came um eine Lösung zu finden.",
+        "Please open /tmp/um/index.",
+        "Read from the file my_uh_code."
+    ])
+    func preserveMixedSpeechAndLiterals(source: String) {
+        #expect(DictationFillerCleanup.apply(to: source) == source)
+    }
+
     @Test("A transcript that is only a filler is left as spoken")
     func loneFiller() {
         #expect(DictationFillerCleanup.apply(to: "äh") == "äh")

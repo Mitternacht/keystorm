@@ -424,6 +424,156 @@ struct IncrementalPreviewTests {
         #expect(abs(result.startTime + result.words[0].startTime - 0.1) < 0.001)
     }
 
+    @Test("An isolated revision to an earlier timed word waits for another decode while the tail advances")
+    func dictationEarlierRevision() {
+        var preview = IncrementalPreviewTranscript(isDictation: true)
+        let first = preview.plan(for: window(start: 0, end: 0.8, sequence: 1))
+        _ = preview.accept(text: "we send notes", words: [
+            word("we", 0.01, 0.08), word("send", 0.10, 0.30), word("notes", 0.52, 0.70)
+        ], plan: first)
+        let next = preview.plan(for: window(start: 0, end: 0.95, sequence: 2))
+        let start = next.window.startTime
+        let result = preview.accept(text: "we sent messages today", words: [
+            word("we", 0.01 - start, 0.08 - start), word("sent", 0.10 - start, 0.30 - start),
+            word("messages", 0.52 - start, 0.72 - start), word("today", 0.78 - start, 0.93 - start)
+        ], plan: next)
+        #expect(result?.text == "we send messages today")
+
+        // A missing anchor triggers an independent wider decode of the disputed sound.
+        let ambiguous = preview.plan(for: window(start: 0, end: 1, sequence: 3))
+        #expect(preview.accept(text: "other", words: [
+            word("other", 0.8 - ambiguous.window.startTime, 0.93 - ambiguous.window.startTime)
+        ], plan: ambiguous) == nil)
+        let wider = preview.plan(for: window(start: 0, end: 1.05, sequence: 4))
+        #expect(wider.window.startTime == 0)
+        let confirmed = preview.accept(text: "we sent messages today", words: [
+            word("we", 0.01, 0.08), word("sent", 0.10, 0.30),
+            word("messages", 0.52, 0.72), word("today", 0.78, 0.93)
+        ], plan: wider)
+        #expect(confirmed?.text == "we sent messages today")
+    }
+
+    @Test("A provisional full stop at the acoustic edge does not become a mid-sentence period")
+    func dictationEdgePunctuation() {
+        var preview = IncrementalPreviewTranscript(isDictation: true)
+        let first = preview.plan(for: window(start: 0, end: 0.7, sequence: 1))
+        let result = preview.accept(text: "Keep it local.", words: [
+            word("Keep", 0.01, 0.15), word("it", 0.2, 0.3), word("local.", 0.4, 0.67)
+        ], plan: first)
+        #expect(result?.text == "Keep it local")
+    }
+
+    @Test("Right context confirms or releases a deferred period when the word becomes the splice anchor",
+          arguments: [true, false])
+    func corroboratedAnchorPunctuation(confirmed: Bool) {
+        var preview = IncrementalPreviewTranscript(isDictation: true)
+        let opening = preview.plan(for: window(start: 0, end: 2, sequence: 1))
+        let provisional = preview.accept(text: "Stay local.", words: [
+            word("Stay", 0.7, 0.95), word("local.", 1.4, 1.7)
+        ], plan: opening)
+        #expect(provisional?.text == "Stay local")
+        let next = preview.plan(for: window(start: 0, end: 2.5, sequence: 2))
+        let start = next.window.startTime
+        let anchor = confirmed ? "local." : "local"
+        let result = preview.accept(text: anchor + " Tomorrow", words: [
+            word(anchor, 1.4 - start, 1.7 - start), word("Tomorrow", 2.1 - start, 2.45 - start)
+        ], plan: next)
+        #expect(result?.text == "Stay " + anchor + " Tomorrow")
+    }
+
+    @Test("A normal crop uses less left context while an ambiguous splice retains wider validation")
+    func dictationAnchorContextDuringRecovery() {
+        var preview = IncrementalPreviewTranscript(isDictation: true)
+        let opening = preview.plan(for: window(start: 0, end: 4, sequence: 1))
+        _ = preview.accept(text: "first earlier later edge", words: [
+            word("first", 0.1, 0.3), word("earlier", 1.8, 2.1),
+            word("later", 2.8, 3.1), word("edge", 3.8, 3.95)
+        ], plan: opening)
+        let normal = preview.plan(for: window(start: 0, end: 4.1, sequence: 2))
+        #expect(abs(normal.window.startTime - 2.6) < 0.001)
+        #expect(preview.accept(text: "misheard", words: [word("misheard", 0.3, 0.5)], plan: normal) == nil)
+        let retry = preview.plan(for: window(start: 0, end: 4.3, sequence: 3))
+        #expect(abs(retry.window.startTime - 1.5) < 0.001)
+        let result = preview.accept(text: "earlier words", words: [
+            word("earlier", 0.3, 0.6), word("words", 2.3, 2.6)
+        ], plan: retry)
+        #expect(result?.text == "first earlier words")
+    }
+
+    @Test("An available timed anchor just outside the ordinary short crop avoids a full ring replay")
+    func dictationUsesAvailableBoundedAnchor() {
+        var preview = IncrementalPreviewTranscript(isDictation: true)
+        let opening = preview.plan(for: window(start: 0, end: 12, sequence: 1))
+        _ = preview.accept(text: "old anchor syllable", words: [
+            word("old", 0.1, 0.4), word("anchor", 10.6, 10.9), word("syllable", 11.7, 11.95)
+        ], plan: opening)
+        let next = preview.plan(for: window(start: 0.6, end: 12.6, sequence: 2))
+        let start = next.window.startTime
+        #expect(start > 10 && start < 10.6)
+        let result = preview.accept(text: "anchor syllables follow", words: [
+            word("anchor", 10.6 - start, 10.9 - start), word("syllables", 11.7 - start, 11.96 - start),
+            word("follow", 12.1 - start, 12.45 - start)
+        ], plan: next)
+        #expect(result?.text == "old anchor syllables follow")
+    }
+
+    @Test("Retiming an unrelated older word does not duplicate its neighbor")
+    func dictationRetimeIsNotAWordRevision() {
+        var preview = IncrementalPreviewTranscript(isDictation: true)
+        let first = preview.plan(for: window(start: 0, end: 0.8, sequence: 1))
+        _ = preview.accept(text: "the notes today", words: [
+            word("the", 0.10, 0.30), word("notes", 0.32, 0.5), word("today", 0.6, 0.78)
+        ], plan: first)
+        let next = preview.plan(for: window(start: 0, end: 1.05, sequence: 2))
+        // Force a full-window retry: no old word matches the crop, including its anchor.
+        _ = preview.accept(text: "changed", words: [
+            word("changed", 0.7 - next.window.startTime, 0.9 - next.window.startTime)
+        ], plan: next)
+        let wider = preview.plan(for: window(start: 0, end: 1.1, sequence: 3))
+        let result = preview.accept(text: "keep the notes today", words: [
+            word("keep", 0.10, 0.30), word("the", 0.32, 0.48),
+            word("notes", 0.52, 0.76), word("today", 0.86, 1.05)
+        ], plan: wider)
+        #expect(result?.text == "keep the notes today")
+    }
+
+    @Test("Full recovery keeps earlier speech when the decoder omits the ring's leading language")
+    func dictationFullRecoveryPreservesMissedOpening() {
+        var preview = IncrementalPreviewTranscript(isDictation: true)
+        let first = preview.plan(for: window(start: 0, end: 12, sequence: 1))
+        _ = preview.accept(text: "save five files wir sprechen", words: [
+            word("save", 5.2, 5.6), word("five", 5.7, 6), word("files", 6.1, 6.5),
+            word("wir", 11.3, 11.55), word("sprechen", 11.65, 11.94)
+        ], plan: first)
+        let next = preview.plan(for: window(start: 4, end: 16, sequence: 2))
+        #expect(next.window.startTime == 4)
+        let result = preview.accept(text: "wir sprechen jetzt", words: [
+            word("wir", 7.32, 7.56), word("sprechen", 7.66, 7.94), word("jetzt", 10.1, 10.5)
+        ], plan: next)
+        #expect(result?.text == "save five files wir sprechen jetzt")
+    }
+
+    @Test("Full recovery preserves a word divided by the rolling ring when the following sound still matches",
+          arguments: [true, false])
+    func dictationFullRecoveryPreservesCrossingWord(matched: Bool) {
+        var preview = IncrementalPreviewTranscript(isDictation: true)
+        let first = preview.plan(for: window(start: 0, end: 12, sequence: 1))
+        _ = preview.accept(text: "files Wir zuletzt", words: [
+            word("files", 3.48, 4.2),
+            word("Wir", 4.2, 4.44), word("zuletzt", 11.6, 11.94)
+        ], plan: first)
+        let next = preview.plan(for: window(start: 4, end: 16, sequence: 2))
+        #expect(next.window.startTime == 4)
+        let opening = matched ? "Wir" : "Sie"
+        let result = preview.accept(text: opening + " sprechen", words: [
+            word(opening, 0.24, 0.56), word("sprechen", 0.58, 0.96)
+        ], plan: next)
+        #expect(result?.text == (matched ? "files Wir sprechen" : "Sie sprechen"))
+        if matched, let result, let first = result.words.first {
+            #expect(abs(result.startTime + first.startTime - 3.48) < 0.001)
+        }
+    }
+
     private enum PreviewAttemptFailure: Error { case expected }
 
     private func window(start: Double, end: Double, sequence: Int64,

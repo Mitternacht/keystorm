@@ -19,6 +19,19 @@ nonisolated struct SpeechWindowResult: Codable, Sendable {
     let transcript: TranscriptRevision
     /// Absolute session times from native model timings; empty when unavailable.
     let words: [TimedSpeechWord]
+    /// Measured after file conversion, relative to the PCM the speech model actually received.
+    var omittedInputSamples: Int?
+    var coversWholeWindow: Bool { omittedInputSamples == 0 && transcript.isComplete }
+
+    /// Separate durable records may come from the same verified worker response.
+    func revision(owning core: AudioSegment) -> TranscriptRevision {
+        var owned = transcript
+        owned.id = UUID()
+        owned.segmentIDs = [core.id]
+        owned.startTime = core.startTime
+        owned.endTime = core.endTime
+        return owned
+    }
 }
 
 /// Networking is confined to install(). Inference loads only app-managed local files.
@@ -295,6 +308,7 @@ actor LocalInference {
         // A window over the 240_000-sample cap (resampling rounding, or segments that ran slightly past 5 s) sheds
         // the excess from the outer edges of its context segments, never from the segment whose words are kept.
         // Without a known core, only a few samples of rounding come off the tail, as before.
+        let inputSampleCount = samples.count
         var leadingTrim = 0
         if samples.count > 240_000 {
             let excess = samples.count - 240_000
@@ -331,6 +345,20 @@ actor LocalInference {
         var text = result.text
         var complete = validNativeTimings
         if model.id == ModelCatalog.primarySpeech.id, validNativeTimings {
+            let tokens = result.tokenTimings ?? []
+            let unknownEnds = tokens.filter { $0.token.contains("<unk>") }.map(\.endTime)
+            let weakTimes = tokens.filter { $0.confidence < 0.5 && $0.token.contains(where: \.isLetter) }
+                .map { ($0.startTime + $0.endTime) / 2 }
+            let suspects = SpeechGapRecovery.suspectSpans(samples: samples, words: relativeWords,
+                                                         unknownEnds: unknownEnds, weakTimes: weakTimes)
+            for suspect in suspects.sorted(by: { $0.wordIndices.lowerBound > $1.wordIndices.lowerBound }) {
+                let original = Array(relativeWords[suspect.wordIndices])
+                if let agreed = try await Self.recoverDisputedWords(original, suspect: suspect, samples: samples,
+                                                                     tokens: tokens, speech: speech) {
+                    relativeWords.replaceSubrange(suspect.wordIndices, with: agreed)
+                    text = relativeWords.map(\.word).joined(separator: " ")
+                }
+            }
             let gaps = SpeechGapRecovery.uncoveredSpeechRanges(samples: samples, words: relativeWords)
             var recovered: [TimedSpeechWord] = []
             for gap in gaps {
@@ -357,6 +385,15 @@ actor LocalInference {
             }
             complete = validNativeTimings && SpeechGapRecovery.uncoveredSpeechRanges(samples: samples, words: relativeWords).isEmpty
         }
+        // A decoder unknown has no lexical reading. Make the uncertainty explicit
+        // in both text and timed words, including when both local reads disagreed.
+        text = SpeechGapRecovery.markingUnknownTokens(in: text)
+        if relativeWords.contains(where: { $0.word.contains("<unk>") }) {
+            relativeWords = relativeWords.map {
+                TimedSpeechWord(word: SpeechGapRecovery.markingUnknownTokens(in: $0.word),
+                                startTime: $0.startTime, endTime: $0.endTime)
+            }
+        }
         let transcript = TranscriptRevision(rawText: text, text: text,
                                   segmentIDs: ordered.map(\.id), startTime: first.startTime,
                                   endTime: last.endTime, timingPrecision: .window,
@@ -365,7 +402,63 @@ actor LocalInference {
         let words = relativeWords.map {
             TimedSpeechWord(word: $0.word, startTime: origin + $0.startTime, endTime: origin + $0.endTime)
         }
-        return SpeechWindowResult(transcript: transcript, words: words)
+        return SpeechWindowResult(transcript: transcript, words: words,
+                                  omittedInputSamples: inputSampleCount - samples.count)
+    }
+
+    private static func recoverDisputedWords(_ original: [TimedSpeechWord], suspect: SpeechGapRecovery.SuspectSpan,
+                                             samples: [Float], tokens: [TokenTiming], speech: AsrManager) async throws -> [TimedSpeechWord]? {
+        guard suspect.crops.count == 2, suspect.crops[0] != suspect.crops[1] else { return nil }
+        let reliable = original.filter { word in
+            let pieces = tokens.filter {
+                let middle = ($0.startTime + $0.endTime) / 2
+                return middle >= word.startTime && middle < word.endTime &&
+                    $0.token.contains(where: { $0.isLetter || $0.isNumber })
+            }
+            return !pieces.isEmpty && pieces.allSatisfy { $0.confidence >= 0.97 }
+        }.map(\.word)
+        var alternatives: [[TimedSpeechWord]] = []
+        for crop in suspect.crops {
+            try Task.checkCancellation()
+            let lower = max(0, Int((crop.lowerBound * 16_000).rounded()))
+            let upper = min(samples.count, Int((crop.upperBound * 16_000).rounded()))
+            guard upper - lower >= 4_800 else { return nil }
+            let start = Double(lower) / 16_000, end = Double(upper) / 16_000
+            let from = max(start, suspect.evidence.lowerBound)
+            let to = min(end, suspect.evidence.upperBound)
+            guard from < to else { return nil }
+            do {
+                var state = try TdtDecoderState()
+                let result = try await speech.transcribe(Array(samples[lower..<upper]), decoderState: &state)
+                try Task.checkCancellation()
+                let timings = result.tokenTimings ?? []
+                try validateSpeechTokenCount(timings.count)
+                // A trailing punctuation piece can extend the final word by
+                // several encoder frames of silence. Crop by speech; the original
+                // sentence supplies the punctuation after the words agree.
+                let lexicalTimings = timings.enumerated().compactMap { index, token -> TokenTiming? in
+                    let next = index + 1
+                    if token.token.allSatisfy({ ".,;:!?".contains($0) }),
+                       next == timings.count || timings[next].token.hasPrefix(" ") || timings[next].token.hasPrefix("▁") {
+                        return nil
+                    }
+                    return token
+                }
+                let words = buildWordTimings(from: lexicalTimings).map {
+                    TimedSpeechWord(word: $0.word, startTime: $0.startTime, endTime: $0.endTime)
+                }
+                alternatives.append(try SpeechGapRecovery.validatedRepairWords(words, repairStart: start,
+                    repairDuration: end - start, ownedGap: from..<to))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                return nil // The verified primary transcript remains usable.
+            }
+        }
+        guard alternatives.count == 2 else { return nil }
+        return SpeechGapRecovery.agreedRepair(original: original, first: alternatives[0],
+                                              second: alternatives[1], reliableWords: reliable)
     }
 
     /// Prewarms only the app-managed, fully verified speech model. It never records
@@ -540,7 +633,7 @@ actor LocalInference {
                     let result = try SourceDraftGeneration.run(input: inputForGeneration,
                         context: contextForGeneration, constraint: constraint, maxTokens: outputLimit,
                         vocabSize: grammar.tokenizer.vocabSize, drafts: drafts, maximumDraftTokens: 16,
-                        stopDraftingAfterRejection: true, measurePhases: false,
+                        stopDraftingAfterRejection: true, resumeAfterAlignment: true, measurePhases: false,
                         recordToken: { _, _ in attempt.recordGeneratedToken() }, emit: attempt.emit)
                     return LocalCleanGeneration.LoopResult(generatedTokens: result.generatedTokens,
                         acceptedTokens: result.acceptedTokens, counters: result.counters)
@@ -570,6 +663,9 @@ actor LocalInference {
                 "transformSourceDraftFallback": outcome.fallbackReason.rawValue
             ]
             if let counters = outcome.counters {
+                metrics["transformSourceDraftPrefillMicroseconds"] = counters.prefillMicroseconds
+                metrics["transformSourceDraftFirstEvaluationMicroseconds"] = counters.firstEvaluationMicroseconds
+                metrics["transformSourceDraftResumptions"] = UInt64(counters.alignedResumptions)
                 metrics["transformSourceDraftRounds"] = UInt64(counters.draftRounds)
                 metrics["transformSourceDraftProposedTokens"] = UInt64(counters.proposedTokens)
                 metrics["transformSourceDraftVerifiedTokens"] = UInt64(counters.verifiedDraftTokens)

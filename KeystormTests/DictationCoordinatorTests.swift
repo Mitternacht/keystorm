@@ -968,6 +968,67 @@ struct DictationCoordinatorTests {
         #expect(revision.sourceTranscriptIDs == fixture.session.transcripts.map(\.id))
     }
 
+    @Test("Clean keeps repeated words across a clip or pause while removing a stutter inside one clip")
+    func cleanPreservesRepetitionsAcrossCaptureBoundaries() throws {
+        var fixture = makeCompleteRecording()
+        fixture.session.dictation = DictationSession(recordings: [DictationRecordingMetadata(id: fixture.takeID, captureMode: .clean)])
+        let parts = ["The the answer is I", "I think we should", "we should go."]
+        for index in parts.indices {
+            fixture.session.transcripts[index].rawText = parts[index]
+            fixture.session.transcripts[index].text = parts[index]
+        }
+        let source = try WorkspaceModel.completeDictationText(in: fixture.session, takeID: fixture.takeID)
+        #expect(source.text == "The answer is I I think we should we should go.")
+        for candidate in ["The answer is I think we should we should go.", "The answer is I I think we should go."] {
+            #expect(throws: DictationTransformError.changedContent) {
+                try WorkspaceModel.validateBoundaryRepetitions(in: fixture.session, source: source, output: candidate)
+            }
+        }
+        try WorkspaceModel.validateBoundaryRepetitions(in: fixture.session, source: source,
+            output: "The answer is I, I think we should, we should go.")
+    }
+
+    @Test("A native pause preserves repeated words and phrases inside a single saved transcript")
+    func cleanPreservesMeasuredPauses() throws {
+        var fixture = makeCompleteRecording()
+        fixture.session.dictation = DictationSession(recordings: [DictationRecordingMetadata(id: fixture.takeID, captureMode: .clean)])
+        fixture.session.brief?.takes[0].intervalIDs = []
+        fixture.session.segments.removeLast()
+        let words = ["The", "the", "code", "is", "I", "I", "think", "we", "should", "we", "should", "go."]
+        let starts = [0.0, 0.1, 0.2, 0.4, 0.5, 1.15, 1.35, 1.55, 1.8, 2.45, 2.65, 2.85]
+        let timed = words.indices.map { TimedSpeechWord(word: words[$0], startTime: starts[$0], endTime: starts[$0] + 0.1) }
+        let text = words.joined(separator: " ")
+        var revision = TranscriptRevision(rawText: text, text: text,
+            segmentIDs: fixture.session.segments.map(\.id), startTime: 0, endTime: 4)
+        revision.recordDictationPauses(in: timed)
+        fixture.session.transcripts = [try JSONDecoder().decode(TranscriptRevision.self, from: JSONEncoder().encode(revision))]
+        let source = try WorkspaceModel.completeDictationText(in: fixture.session, takeID: fixture.takeID)
+        #expect(source.text == "The code is I I think we should we should go.")
+        for candidate in ["The code is I think we should we should go.", "The code is I I think we should go."] {
+            #expect(throws: DictationTransformError.changedContent) {
+                try WorkspaceModel.validateBoundaryRepetitions(in: fixture.session, source: source, output: candidate)
+            }
+        }
+
+        // Old recordings, unusable evidence and later content edits have no inferred pause.
+        var legacy = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(revision)) as? [String: Any])
+        legacy.removeValue(forKey: "dictationPauses")
+        let archived = try JSONSerialization.data(withJSONObject: legacy)
+        fixture.session.transcripts = [try JSONDecoder().decode(TranscriptRevision.self, from: archived)]
+        #expect(try WorkspaceModel.completeDictationText(in: fixture.session, takeID: fixture.takeID).text.contains("is I think"))
+        revision.text = "The code is I think we should go."
+        fixture.session.transcripts = [revision]
+        #expect(try WorkspaceModel.completeDictationText(in: fixture.session, takeID: fixture.takeID).text == revision.text)
+        revision.rawText = "Unrelated audio."
+        revision.recordDictationPauses(in: timed)
+        #expect(revision.dictationPauses == nil)
+        revision.rawText = text
+        var invalid = timed
+        invalid[2] = TimedSpeechWord(word: words[2], startTime: .nan, endTime: 0.3)
+        revision.recordDictationPauses(in: invalid)
+        #expect(revision.dictationPauses == nil)
+    }
+
     @Test("A complete multi-segment speech window is accepted without duplicating its text")
     func groupedWindowIsEmittedOnce() throws {
         var fixture = makeCompleteRecording()

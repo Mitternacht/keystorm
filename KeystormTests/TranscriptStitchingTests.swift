@@ -18,8 +18,11 @@ struct TranscriptStitchingTests {
             ("Es geht um das Ziel,", "Ziel danach weiter.", "Es geht um das Ziel, danach weiter.")
           ])
     func seamDuplicateIsRemoved(first: String, second: String, expected: String) {
-        let parts = [transcript(first, 0, 5), transcript(second, 5, 10)]
-        #expect(WorkspaceModel.stitchedText(parts, \.text) == expected)
+        var left = transcript(first, 0, 5)
+        var right = transcript(second, 5, 10)
+        left.segmentIDs = [left.id]
+        right.leadingDuplicateOfSegmentID = left.id
+        #expect(WorkspaceModel.stitchedText([left, right], \.text) == expected)
     }
 
     @Test("A repeated word inside a segment, across a pause, or across a gap in the audio is never touched")
@@ -33,12 +36,70 @@ struct TranscriptStitchingTests {
                 == "Eins zwei drei vier")
     }
 
+    @Test("Adjacent clip times alone do not prove that repeated speech came from the same sound",
+          arguments: [("The code is 5", "5 2"), ("I had", "had enough."), ("It's very", "very good.")])
+    func repeatedBoundaryWordsArePreserved(first: String, second: String) {
+        let parts = [transcript(first, 0, 5), transcript(second, 5, 10)]
+        #expect(WorkspaceModel.stitchedText(parts, \.text) == first + " " + second)
+    }
+
     @Test("Empty segments and a single segment stitch without surprises")
     func edges() {
         #expect(WorkspaceModel.stitchedText([], \.text).isEmpty)
         #expect(WorkspaceModel.stitchedText([transcript("Hallo Welt", 0, 5)], \.text) == "Hallo Welt")
         #expect(WorkspaceModel.stitchedText([transcript("Hallo", 0, 5), transcript("", 5, 10), transcript("Hallo Welt", 10, 15)], \.text)
-                == "Hallo Welt")
+                == "Hallo Hallo Welt")
+    }
+
+    @Test("Only shared sound across the ownership midpoint marks a duplicate")
+    func acousticSeamEvidence() {
+        let left = TimedSpeechWord(word: "5", startTime: 4.81, endTime: 5.13)
+        let same = TimedSpeechWord(word: "5", startTime: 4.89, endTime: 5.21)
+        let repeated = TimedSpeechWord(word: "5", startTime: 5.1, endTime: 5.3)
+        #expect(WorkspaceModel.sameSeamSound(left, same, boundary: 5))
+        #expect(!WorkspaceModel.sameSeamSound(left, repeated, boundary: 5))
+        #expect(!WorkspaceModel.sameSeamSound(left, nil, boundary: 5))
+    }
+
+    @Test("Two decodes can rescue a repeated seam word when its sound is distinct from the owned word")
+    func repeatedLostSeamWord() {
+        let earlier = TimedSpeechWord(word: "had", startTime: 4.45, endTime: 4.70)
+        let before = TimedSpeechWord(word: "had", startTime: 4.81, endTime: 5.13)
+        let after = TimedSpeechWord(word: "had", startTime: 4.89, endTime: 5.21)
+        #expect(WorkspaceModel.timedSeamBridge(tail: [after], lead: [before],
+            previous: earlier, next: nil, boundary: 5) == ["had"])
+        #expect(WorkspaceModel.timedSeamBridge(tail: [after], lead: [before],
+            previous: before, next: after, boundary: 5).isEmpty)
+    }
+
+    @Test("An empty clip cannot donate a repeated word from a different interval")
+    func anEmptyNeighborOwnsNoDuplicate() {
+        let left = transcript("I said yes", 0, 5)
+        var empty = transcript("", 5, 10)
+        empty.segmentIDs = [empty.id]
+        var resumed = transcript("yes again.", 10, 15)
+        resumed.leadingDuplicateOfSegmentID = empty.id
+        #expect(WorkspaceModel.stitchedText([left, empty, resumed], \.text) == "I said yes yes again.")
+    }
+
+    @Test("Every word of a lost phrase needs matching audio in both windows",
+          arguments: [["to", "a"], ["to", "a", "new"]])
+    func timedPhraseBridge(tokens: [String]) {
+        func words(start: Double, duration: Double, step: Double) -> [TimedSpeechWord] {
+            tokens.enumerated().map { index, text in
+                let time = start + step * Double(index)
+                return TimedSpeechWord(word: text, startTime: time, endTime: time + duration)
+            }
+        }
+        let left = words(start: 4.86, duration: 0.20, step: 0.01)
+        let right = words(start: 4.92, duration: 0.20, step: 0.01)
+        #expect(WorkspaceModel.timedSeamBridge(tail: right, lead: left,
+            previous: nil, next: nil, boundary: 5) == tokens)
+
+        let earlier = words(start: 4.8, duration: 0.05, step: 0.06)
+        let later = words(start: 5.01, duration: 0.05, step: 0.06)
+        #expect(WorkspaceModel.timedSeamBridge(tail: later, lead: earlier,
+            previous: earlier.last, next: later.first, boundary: 5).isEmpty)
     }
 
     // MARK: Words both windows left to the other

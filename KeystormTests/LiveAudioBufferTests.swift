@@ -5,6 +5,39 @@ import os
 @testable import Keystorm
 
 struct LiveAudioBufferTests {
+    @Test func waitingForAudioHandlesBothBufferedSamplesAndClose() async throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let preview = LiveAudioBuffer(format: format, intervalID: UUID())
+        defer { preview.close() }
+        let audio = try samples(format: format, frames: 1_600, values: [0.25])
+        async let opening: Void = preview.waitForSamples(after: 0, minimumSamples: 4_800)
+        await feed(preview, buffer: audio, count: 3, startFrame: 0, rate: 16_000)
+        await opening
+        // Availability may precede the registration on the conversion queue.
+        await preview.waitForSamples(after: 0, minimumSamples: 4_800)
+        let first = try #require(await preview.snapshot(after: 0, minimumSamples: 4_800))
+        #expect(first.samples.count == 4_800)
+        async let closed: Void = preview.waitForSamples(after: first.sequence, minimumSamples: 4_800)
+        preview.close()
+        await closed
+        #expect(await preview.snapshot(after: first.sequence) == nil)
+    }
+
+    @Test func firstWindowWaitsForLateThirdCaptureCallback() async throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let preview = LiveAudioBuffer(format: format, intervalID: UUID())
+        defer { preview.close() }
+        let audio = try samples(format: format, frames: 1_600, values: [0.25])
+        await feed(preview, buffer: audio, count: 2, startFrame: 0, rate: 16_000)
+        let producer = Task {
+            try await Task.sleep(for: .milliseconds(340))
+            preview.enqueue(audio, timestamp: timestamp(frame: 3_200, rate: 16_000))
+        }
+        defer { producer.cancel() }
+        await preview.waitForSamples(after: 0, minimumSamples: 4_800)
+        #expect(await preview.snapshot(after: 0, minimumSamples: 4_800)?.sequence == 3)
+    }
+
     @Test func monoPreviewStartsBeforeDurableSegmentAndOwnsItsSamples() async throws {
         let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
         let interval = UUID()

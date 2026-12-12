@@ -597,6 +597,13 @@ final class DictationDeliveryService {
     private var inFlightDelivery: (id: UUID, target: ObjectIdentifier)?
     private let correctionScheduler: any ExternalCorrectionScheduling
     private var correctionLease: ExternalCorrectionLease?
+    // Only the next delivery and shutdown join this task. Capture may start immediately.
+    private var clipboardRestoration: Task<Void, Never>?
+
+    func waitForClipboardRestoration() async {
+        await clipboardRestoration?.value
+    }
+
     private let pasteTiming: DictationPasteTiming
     private let accessibilityWarmUp: DictationAccessibilityWarmUp
     /// Live AXManualAccessibility grants by process; weak, so only captures keep them alive.
@@ -965,6 +972,11 @@ final class DictationDeliveryService {
     /// recording is never written to, and neither is an excluded app that focus moved into.
     func deliver(_ requestedText: String, to target: DictationCapturedTarget, deliveryID: UUID,
                  exclusions: DictationUserExclusions = .empty) async -> DictationDeliveryReceipt {
+        await deliver(requestedText, to: target, deliveryID: deliveryID, currentExclusions: { exclusions })
+    }
+
+    func deliver(_ requestedText: String, to target: DictationCapturedTarget, deliveryID: UUID,
+                 currentExclusions: () -> DictationUserExclusions) async -> DictationDeliveryReceipt {
         // Return the original acknowledgment for a duplicate UUID; never write twice.
         if let existing = receipts[deliveryID] { return existing }
         let targetID = ObjectIdentifier(target)
@@ -988,6 +1000,12 @@ final class DictationDeliveryService {
         defer { target.releaseManualAccessibility() }
         inFlightDelivery = (deliveryID, targetID)
         defer { inFlightDelivery = nil }
+        // A second delivery must never back up our first staged item. Join before any target checks
+        // so focus, exclusions and clipboard contents are all validated after the suspension.
+        if let clipboardRestoration {
+            await clipboardRestoration.value
+            self.clipboardRestoration = nil
+        }
         // Read before the new attempt replaces it: a dictation that starts where the last one ended continues it.
         let preceding = precedingCharacter(for: target, previous: currentLastInsertion())
         // A new attempt supersedes the previous insertion: only the newest one can be undone.
@@ -1005,6 +1023,7 @@ final class DictationDeliveryService {
         // "one. Two", not "one.Two". The space is part of the insertion, so Undo removes it too.
         let text = requestedText.utf16.count < Self.maximumInsertionUTF16 ?
             DictationSpacing.spaced(requestedText, after: preceding) : requestedText
+        let exclusions = currentExclusions()
         if let refusal = exclusionRefusal(for: target, exclusions: exclusions) {
             return record(refusal.outcome, refusal.message, target: target, deliveryID: deliveryID)
         }
@@ -1015,7 +1034,7 @@ final class DictationDeliveryService {
             bundleIdentifier: target.descriptor.bundleIdentifier, name: target.descriptor.appName)
         if target.strategy == .pasteFallback {
             return await deliverPasteFallback(text, to: target, application: app, deliveryID: deliveryID,
-                                              websites: exclusions.websites)
+                                              currentExclusions: currentExclusions)
         }
         guard isStillFocused(target.field, application: app) else {
             return record(.targetChanged, "The destination app or text field changed. Copy the result instead.",
@@ -1055,12 +1074,26 @@ final class DictationDeliveryService {
                     return record(.failed, "This field has no supported insertion method.", target: target, deliveryID: deliveryID)
                 }
                 paste = try await adapter.preparePaste(text, in: target.field, processIdentifier: app.processIdentifier)
-                // Clipboard providers can take time to materialize. Validate the complete target again after staging.
-                let latest = try adapter.snapshot(of: target.field, maximumUTF16: Self.maximumFieldUTF16)
+                // Clipboard providers can take time to materialize. Recheck the live policy before inspecting the field.
+                let current = currentExclusions()
+                if let refusal = exclusionRefusal(for: target, exclusions: current) {
+                    return record(refusal.outcome, refusal.message, target: target, deliveryID: deliveryID)
+                }
+                guard isStillFocused(target.field, application: app) else {
+                    return record(.targetChanged, "The destination changed before pasting. Copy the result instead.",
+                                  target: target, deliveryID: deliveryID)
+                }
                 let latestMetadata = try adapter.metadata(for: target.field)
                 guard latestMetadata.processIdentifier == app.processIdentifier, latestMetadata.supportsInsertion,
-                      latestMetadata.role == target.qualifiedRole,
-                      latest.isValid(maximumUTF16: Self.maximumFieldUTF16), latest.selection == target.selection,
+                      latestMetadata.role == target.qualifiedRole else {
+                    return record(.targetChanged, "The destination changed before pasting. Copy the result instead.",
+                                  target: target, deliveryID: deliveryID)
+                }
+                if let refusal = websiteRefusal(for: target.field, websites: current.websites) {
+                    return record(refusal.outcome, refusal.message, target: target, deliveryID: deliveryID)
+                }
+                let latest = try adapter.snapshot(of: target.field, maximumUTF16: Self.maximumFieldUTF16)
+                guard latest.isValid(maximumUTF16: Self.maximumFieldUTF16), latest.selection == target.selection,
                       SHA256.hash(data: Data(latest.text.utf8)) == target.fingerprint,
                       isStillFocused(target.field, application: app) else {
                     return record(.targetChanged, "The destination changed before pasting. Copy the result instead.",
@@ -1127,7 +1160,11 @@ final class DictationDeliveryService {
     /// The caller has already applied the generic at-most-once, ownership, size and trust guards.
     private func deliverPasteFallback(_ text: String, to target: DictationCapturedTarget,
                                       application app: DictationDeliveryApplication,
-                                      deliveryID: UUID, websites: [String]) async -> DictationDeliveryReceipt {
+                                      deliveryID: UUID, currentExclusions: () -> DictationUserExclusions) async -> DictationDeliveryReceipt {
+        let exclusions = currentExclusions()
+        if let refusal = exclusionRefusal(for: target, exclusions: exclusions) {
+            return record(refusal.outcome, refusal.message, target: target, deliveryID: deliveryID)
+        }
         guard isStillFocused(target.field, application: app) else {
             return record(.targetChanged, "The destination app or text field changed. Copy the result instead.",
                           target: target, deliveryID: deliveryID)
@@ -1136,7 +1173,7 @@ final class DictationDeliveryService {
             return record(.targetChanged, "The destination field or its selection changed. Copy the result instead.",
                           target: target, deliveryID: deliveryID)
         }
-        if let refusal = websiteRefusal(for: target.field, websites: websites) {
+        if let refusal = websiteRefusal(for: target.field, websites: exclusions.websites) {
             return record(refusal.outcome, refusal.message, target: target, deliveryID: deliveryID)
         }
         guard adapter.canPostPasteEvents else {
@@ -1157,11 +1194,15 @@ final class DictationDeliveryService {
         var restoresClipboard = true
         defer { if restoresClipboard { paste.restoreIfOwned() } }
         // Staging can take time. Revalidate the complete target once more before any event is posted.
+        let latestExclusions = currentExclusions()
+        if let refusal = exclusionRefusal(for: target, exclusions: latestExclusions) {
+            return record(refusal.outcome, refusal.message, target: target, deliveryID: deliveryID)
+        }
         guard isStillFocused(target.field, application: app), pasteFallbackFieldIsUnchanged(target, application: app) else {
             return record(.targetChanged, "The destination changed before pasting. Copy the result instead.",
                           target: target, deliveryID: deliveryID)
         }
-        if let refusal = websiteRefusal(for: target.field, websites: websites) {
+        if let refusal = websiteRefusal(for: target.field, websites: latestExclusions.websites) {
             return record(refusal.outcome, refusal.message, target: target, deliveryID: deliveryID)
         }
         // A field that did not expose a selection at Start may make it available before the shortcut.
@@ -1182,6 +1223,12 @@ final class DictationDeliveryService {
         }
         if let caret = await waitForPastedCaret(afterInserting: text, at: selectionBefore, paste: paste,
                                                in: target.field, application: app) {
+            restoresClipboard = false
+            let delay = pasteTiming.settleDelay
+            clipboardRestoration = Task { @MainActor in
+                try? await Task.sleep(for: delay)
+                paste.restoreIfOwned()
+            }
             recordInsertion(deliveryID: deliveryID, target: target, text: text, method: .shortcut(
                 before: selectionBefore, after: caret))
             return record(.pasted, "Pasted into \(target.descriptor.appName).", target: target, deliveryID: deliveryID)
@@ -1217,8 +1264,7 @@ final class DictationDeliveryService {
                await adapter.readSelectedTextRange(of: field) == expected {
                 guard await checkFocusedField(field, in: app), ContinuousClock.now < deadline,
                       paste.ownsStagedText else { return nil }
-                try? await Task.sleep(for: pasteTiming.settleDelay)
-                return !Task.isCancelled && paste.ownsStagedText ? expected : nil
+                return Task.isCancelled ? nil : expected
             }
             let remaining = ContinuousClock.now.duration(to: deadline)
             guard remaining > .zero else { break }
@@ -2230,7 +2276,7 @@ final class DictationClipboardLease {
         let cleared = pasteboard.clearContents()
         guard pasteboard.changeCount == cleared else { return nil }
         guard pasteboard.writeObjects([item]) else {
-            if pasteboard.changeCount == cleared { restoreOriginal() }
+            restoreOriginal { pasteboard.changeCount == cleared }
             return nil
         }
         stagedChangeCount = pasteboard.changeCount
@@ -2245,7 +2291,7 @@ final class DictationClipboardLease {
 
     func restoreIfOwned() {
         guard !leftOnPasteboard, isOwned else { return }
-        restoreOriginal()
+        restoreOriginal { isOwned }
         stagedChangeCount = -1
     }
 
@@ -2282,12 +2328,20 @@ final class DictationClipboardLease {
         return item
     }
 
-    private func restoreOriginal() {
+    #if DEBUG
+    var beforeRestoreCommitForTesting: (() -> Void)?
+    #endif
+
+    private func restoreOriginal(whileOwned: () -> Bool) {
         let items = original.map { representations in
             let item = NSPasteboardItem()
             for (type, data) in representations { item.setData(data, forType: type) }
             return item
         }
+        #if DEBUG
+        beforeRestoreCommitForTesting?()
+        #endif
+        guard whileOwned() else { return }
         let cleared = pasteboard.clearContents()
         guard pasteboard.changeCount == cleared else { return }
         if !items.isEmpty { _ = pasteboard.writeObjects(items) }

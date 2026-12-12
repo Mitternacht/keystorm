@@ -189,6 +189,85 @@ struct GenerationComparisonTests {
         }, "Both speculative widths must exercise actual target-verified proposals.")
     }
 
+    @Test("Compare a single aligned source-draft restart on edited dictation",
+          .enabled(if: ProcessInfo.processInfo.environment["KEYSTORM_RUN_GENERATION_COMPARISON"] == "1"),
+          .timeLimit(.minutes(5)))
+    func compareAlignedSourceDraftResumption() async throws {
+        try #require(AppLifecycle.bootstrap?.isReady != true)
+        try #require(FinishLatencyHarness.buildConfiguration == "Release")
+        let models = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+            appropriateFor: nil, create: false).appendingPathComponent("Keystorm/Models", isDirectory: true)
+        let verification = LocalInference(modelDirectory: models)
+        try #require(await verification.isInstalled(ModelCatalog.primaryText))
+        try await verification.prepareText()
+        let configuration = try await verification.configuration(for: ModelCatalog.primaryText)
+        await verification.releaseText()
+
+        let identity = try BenchmarkArtifactIdentity.capture()
+        let instrumentation = try BenchmarkBuildInstrumentation.capture(identity: identity)
+        try #require(!instrumentation.llvmProfileInstrumented)
+        let fixtures = [
+            GenerationFixture(id: "english-correction",
+                source: "Please send the updated meeting notes to Anna, no wait, to Julia on Friday morning."),
+            GenerationFixture(id: "german-correction",
+                source: "Wir treffen uns am Dienstag, nein warte, am Mittwoch um 10 Uhr."),
+            GenerationFixture(id: "english-repetition",
+                source: "I had had enough of waiting, but the result was very very good."),
+            GenerationFixture(id: "new-correction",
+                source: "Let's meet on Monday, no wait, on Tuesday after the weekly planning meeting."),
+            GenerationFixture.all[0]
+        ]
+        let output = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Keystorm-ReleaseBenchmarks", isDirectory: true)
+            .appendingPathComponent("aligned-source-draft-\(UUID().uuidString).json")
+        var report = GenerationComparisonReport(artifactIdentity: identity,
+            buildInstrumentation: instrumentation, fixtures: fixtures)
+        report.experiment = "single-aligned-restart-vs-current-cutoff"
+        report.requestedMeasuredRounds = 4
+        try GenerationComparisonHarness.save(report, to: output)
+        print("ALIGNED_SOURCE_DRAFT_REPORT=\(output.path)")
+        let policies: [GenerationPolicy] = [.adaptive16, .aligned16]
+        let container = try await LLMModelFactory.shared.loadContainer(
+            from: models.appendingPathComponent(ModelCatalog.primaryText.id, isDirectory: true),
+            using: LocalTokenizerLoader())
+        let resources = try await container.perform { context in
+            try GenerationResources(tokenizer: context.tokenizer, policies: policies)
+        }
+        defer { resources.prefix.clear(); MLX.Memory.clearCache() }
+
+        for round in 0..<6 {
+            for offset in fixtures.indices {
+                let fixture = fixtures[(offset + round) % fixtures.count]
+                let request = DictationTransformRequest(sourceRevisionID: UUID(),
+                    sourceSHA256: GenerationComparisonHarness.digest(fixture.source), mode: .clean,
+                    sourceText: fixture.source, configuration: configuration)
+                let order = round.isMultiple(of: 2) ? policies : Array(policies.reversed())
+                var observations: [GenerationPass] = []
+                for (position, policy) in order.enumerated() {
+                    let pass = try await container.perform { context in
+                        try await GenerationComparisonHarness.run(context: context, resources: resources,
+                            request: request, fixture: fixture, policy: policy, round: round, position: position,
+                            measurePeakMemory: true)
+                    }
+                    observations.append(pass)
+                }
+                let baseline = try #require(observations.first { $0.policy == .adaptive16 })
+                for var pass in observations {
+                    pass.matchesBaselineTokens = pass.tokenIDs == baseline.tokenIDs
+                    pass.matchesBaselineOutput = pass.rawEnvelope.utf8.elementsEqual(baseline.rawEnvelope.utf8)
+                    #expect(pass.failure == nil && pass.matcherReset && pass.productionReplyValid)
+                    #expect(pass.matchesBaselineTokens == true && pass.matchesBaselineOutput == true)
+                    report.passes.append(pass)
+                }
+            }
+            try GenerationComparisonHarness.save(report, to: output)
+        }
+        report.completed = true
+        report.finishedAt = Date()
+        try GenerationComparisonHarness.save(report, to: output)
+        Attachment.record(try GenerationComparisonHarness.encode(report), named: output.lastPathComponent)
+    }
+
     @Test("Compare adaptive source drafts with a deterministic rejection cutoff",
           .enabled(if: ProcessInfo.processInfo.environment["KEYSTORM_RUN_GENERATION_COMPARISON"] == "1"),
           .timeLimit(.minutes(5)))
@@ -398,13 +477,14 @@ nonisolated private enum GenerationPolicy: String, Codable, CaseIterable, Sendab
     case draft16 = "source-draft-16"
     case adaptive8 = "adaptive-source-draft-8"
     case adaptive16 = "adaptive-source-draft-16"
-    var adaptive: Bool { self == .adaptive8 || self == .adaptive16 }
+    case aligned16 = "aligned-source-draft-16"
+    var adaptive: Bool { self == .adaptive8 || self == .adaptive16 || self == .aligned16 }
     var fastForward: Bool { self == .localForced || self == .batched }
     var draftWidth: Int? {
         switch self {
         case .draft0: 0
         case .draft8, .adaptive8: 8
-        case .draft16, .adaptive16: 16
+        case .draft16, .adaptive16, .aligned16: 16
         default: nil
         }
     }
@@ -524,7 +604,8 @@ nonisolated private enum GenerationComparisonHarness {
     }
     static func run(context: ModelContext, resources: GenerationResources,
                     request: DictationTransformRequest, fixture: GenerationFixture,
-                    policy: GenerationPolicy, round: Int, position: Int) async throws -> GenerationPass {
+                    policy: GenerationPolicy, round: Int, position: Int,
+                    measurePeakMemory: Bool = false) async throws -> GenerationPass {
         let system = DictationTransformPolicy.systemPrompt(for: .clean, context: nil)
         let source = try LocalInference.transformUserMessage(source: request.sourceText,
             languagePolicy: request.languagePolicy)
@@ -554,6 +635,7 @@ nonisolated private enum GenerationComparisonHarness {
             uncachedInputTokens: prepared.input.text.tokens.size,
             thermalBefore: ProcessInfo.processInfo.thermalState.rawValue,
             lowPowerBefore: ProcessInfo.processInfo.isLowPowerModeEnabled)
+        if measurePeakMemory { MLX.Memory.peakMemory = 0 }
         let start = ContinuousClock.now
         var emitted = ""
         var tokenIDs: [Int] = []
@@ -586,7 +668,7 @@ nonisolated private enum GenerationComparisonHarness {
                     constraint: constraint, maxTokens: request.configuration.outputLimit,
                     vocabSize: resources.grammarTokenizer.vocabSize, drafts: drafts,
                     maximumDraftTokens: width, stopDraftingAfterRejection: policy.adaptive,
-                    measurePhases: true,
+                    resumeAfterAlignment: policy == .aligned16, measurePhases: true,
                     recordToken: { token, _ in tokenIDs.append(token) }, emit: receive)
                 pass.generatedTokens = result.generatedTokens
                 pass.draftPhases = result.metrics
@@ -638,6 +720,10 @@ nonisolated private enum GenerationComparisonHarness {
         pass.lowPowerAfter = ProcessInfo.processInfo.isLowPowerModeEnabled
         pass.prefixCounters = resources.prefix.statistics()
         let memory = MLX.Memory.snapshot()
+        if measurePeakMemory {
+            pass.processFootprintAfter = LocalInference.processFootprint()
+            pass.mlxPassPeakBytes = UInt64(memory.peakMemory)
+        }
         pass.mlxActiveBytes = UInt64(memory.activeMemory)
         pass.mlxCacheBytes = UInt64(memory.cacheMemory)
         MLX.Memory.clearCache()
@@ -689,6 +775,8 @@ nonisolated private struct GenerationPass: Encodable, Sendable {
     var matchesBaselineOutput: Bool?
     var matchesBaselineTokens: Bool?
     var prefixCounters: [String: UInt64] = [:]
+    var processFootprintAfter: UInt64?
+    var mlxPassPeakBytes: UInt64?
     var mlxActiveBytes: UInt64 = 0
     var mlxCacheBytes: UInt64 = 0
     var failure: String?

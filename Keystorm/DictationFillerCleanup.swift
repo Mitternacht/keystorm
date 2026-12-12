@@ -9,11 +9,13 @@ import Foundation
 /// purpose are collapsed ("the the", "ich ich", not "that that" or "had had").
 enum DictationFillerCleanup {
     private static let alwaysFiller = "uh+m?|umm+|erm+|äh+m?|öh+m?|hmm+|mmm+"
-    private static let stutterWords = "i|the|a|an|to|and|we|it|is|in|of|for|you|my|ich|wir|und|es|ein|eine|zu|in"
+    private static let stutterWords = "i|the|a|an|to|and|we|it|is|in|of|for|you|my|ich|wir|und|es|ein|eine|zu"
+    private static let removableStutters = Set(stutterWords.components(separatedBy: "|") + ["should", "die"])
+    static func isStutterWord(_ word: String) -> Bool { removableStutters.contains(word) }
 
     private static let fillerPattern = try! NSRegularExpression(
         // A hyphen joined to a letter makes it part of a word ("uh-huh", "uh-oh", "mm-hmm"), not a filler.
-        pattern: "(,[ \\t]*)?(?<![\\p{L}\\p{N}'’]|\\p{L}-)(?:\(alwaysFiller)|um(?=,))(?![\\p{L}\\p{N}'’]|-\\p{L})([ \\t]*,)?[ \\t]*",
+        pattern: "(,[ \\t]*)?(?<![\\p{L}\\p{N}'’]|\\p{L}-)(?:\(alwaysFiller))(?![\\p{L}\\p{N}'’]|-\\p{L})([ \\t]*,)?[ \\t]*",
         options: [.caseInsensitive])
     private static let stutterPattern = try! NSRegularExpression(
         pattern: "(?<![\\p{L}\\p{N}'’])(\(stutterWords))(?:[ \\t]+\\1)+(?![\\p{L}\\p{N}'’])",
@@ -27,7 +29,9 @@ enum DictationFillerCleanup {
         value = collapseStutters(in: value)
         let result = tidy(value)
         // Never turn a transcript into nothing: a lone "uh" stays as spoken.
-        return result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : result
+        guard !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, result != text,
+              DictationCleanValidator.preservesWrittenLiterals(from: text, to: result) else { return text }
+        return result
     }
 
     private static func removeFillers(from text: String) -> String {
@@ -59,7 +63,8 @@ enum DictationFillerCleanup {
     private static let englishWords: Set<String> = [
         "the", "a", "i", "it", "is", "are", "to", "and", "of", "that", "this", "we", "you", "they", "he", "she",
         "think", "my", "be", "for", "with", "but", "can", "will", "would", "should", "do", "have", "not", "if",
-        "what", "how", "just", "i'm", "it's", "i'll", "don't", "works", "about", "really", "maybe", "actually"]
+        "what", "how", "just", "i'm", "it's", "i'll", "don't", "works", "about", "really", "maybe", "actually",
+        "yeah", "well", "okay", "yes", "no", "please", "let", "so", "basically"]
     private static let germanWords: Set<String> = [
         "der", "die", "das", "und", "ich", "ist", "nicht", "zu", "den", "dem", "ein", "eine", "mit", "für", "auf",
         "wir", "sie", "es", "ja", "nein", "bitte", "aber", "wenn", "dass", "von", "im", "am", "auch", "noch",
@@ -69,8 +74,8 @@ enum DictationFillerCleanup {
         pattern: "(?<![\\p{L}\\p{N}'’])um(?![\\p{L}\\p{N}'’])[ \\t]*,?[ \\t]*", options: [.caseInsensitive])
     private static let wordPattern = try! NSRegularExpression(pattern: "[\\p{L}\\p{N}]+(?:['’][\\p{L}]+)?")
 
-    /// Removes a bare "um" from sentences that are clearly English (more English than German function words)
-    /// and where it is not followed by a number, so "um 10 Uhr" and "um Hilfe bitten" stay.
+    /// A sentence-wide English majority also needs a locally English follower.
+    /// A pause comma alone is ambiguous when the speaker changes languages.
     private static func removeEnglishUm(from text: String) -> String {
         let source = text as NSString
         var output = source
@@ -86,7 +91,11 @@ enum DictationFillerCleanup {
             var rewritten = valueNS
             for match in umPattern.matches(in: value, range: NSRange(location: 0, length: valueNS.length)).reversed() {
                 let after = valueNS.substring(from: match.range.location + match.range.length)
-                if let next = after.first, next.isNumber { continue }
+                // The surrounding sentence can be English while the next phrase is
+                // German. Require evidence immediately after "um" as well.
+                let follower = after.prefix { $0.isLetter || $0 == "'" || $0 == "’" }
+                    .lowercased().replacingOccurrences(of: "’", with: "'")
+                guard englishWords.contains(follower), !germanWords.contains(follower) else { continue }
                 let before = valueNS.substring(to: match.range.location).trimmingCharacters(in: .whitespaces)
                 // "so, um, yes" keeps the comma before it; nothing is left dangling after it.
                 let replacement = before.hasSuffix(",") ? " " : ""
@@ -107,7 +116,7 @@ enum DictationFillerCleanup {
 
     /// Phrases that unmistakably start a spoken self-correction. "I mean" and "or rather" are left out: they begin
     /// ordinary sentences too ("It works. I mean it.").
-    private static let strongCorrectionMarkers: [[String]] = [
+    static let strongCorrectionMarkers: [[String]] = [
         ["no", "wait"], ["wait", "no"], ["scratch", "that"], ["strike", "that"], ["actually", "no"],
         ["sorry", "i", "meant"], ["sorry", "i", "mean"], ["no", "i", "mean"],
         ["nein", "warte"], ["warte", "nein"], ["nee", "warte"], ["streich", "das"],
