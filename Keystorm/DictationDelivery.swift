@@ -59,18 +59,31 @@ enum DictationCaptureFailure: Equatable, Sendable {
 
     var message: String {
         switch self {
-        case .accessibilityPermission: "Accessibility access is off. You can copy your text when you finish."
-        case .noExternalApplication: "Keystorm will save your transcript. To paste into another app, start dictation in a text field there."
+        case .noExternalApplication:
+            "Keystorm will save your transcript. " + explanation
+        case .unsupportedApplication:
+            explanation + " You can copy this one when you finish."
+        case .excludedApplication, .secureField, .secureInput, .excludedWebsite:
+            explanation
+        default:
+            explanation + " You can copy your text when you finish."
+        }
+    }
+
+    var explanation: String {
+        switch self {
+        case .accessibilityPermission: "Accessibility access is off."
+        case .noExternalApplication: "To paste into another app, start dictation in a text field there."
         case .excludedApplication: "Dictation is blocked in this app."
-        case .copyOnlyApplication: "Keystorm can’t paste into this app. You can copy your text when you finish."
-        case .unsupportedApplication: "Turn on Paste into other apps in Settings for your next recording. You can copy this one when you finish."
+        case .copyOnlyApplication: "Keystorm can’t paste into this app."
+        case .unsupportedApplication: "Turn on Paste into other apps in Settings for your next recording."
         case .secureField: "Dictation is unavailable in a protected text field."
-        case .unsupportedField: "Keystorm can’t type in this field. You can copy your text when you finish."
-        case .unavailableField: "Keystorm couldn’t verify this field. You can copy your text when you finish."
-        case .targetChanged: "The active field changed. You can copy your text when you finish."
+        case .unsupportedField: "Keystorm can’t type in this field."
+        case .unavailableField: "Keystorm couldn’t verify this field."
+        case .targetChanged: "The active field changed."
         case .secureInput: "Secure keyboard entry is on. Dictation is unavailable here."
         case .excludedWebsite: "Dictation is blocked on this website."
-        case .unverifiedWebsite: "Keystorm couldn’t check this page against your blocked sites. You can copy your text when you finish."
+        case .unverifiedWebsite: "Keystorm couldn’t check this page against your blocked sites."
         }
     }
 }
@@ -932,7 +945,9 @@ final class DictationDeliveryService {
             guard adapter.canPostPasteEvents else { return .final(.unavailable(.accessibilityPermission)) }
             guard await checkFocusedField(field, in: app) else { return .final(.unavailable(.targetChanged)) }
             guard let editor = await adapter.requestCodexComposerFocus(in: app, thread: field, websites: websites) else {
-                return .final(.unavailable(.unsupportedField))
+                // Codex can expose the thread before its composer. Poll within the existing deadline while
+                // the same thread is focused; the adapter revalidates the composer before requesting focus.
+                return .notFound(.unsupportedField)
             }
             codex.request = (field, editor)
             return .notFound(.unavailableField)

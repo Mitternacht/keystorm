@@ -192,6 +192,7 @@ final class DictationCoordinator {
     @ObservationIgnored private let backend: any DictationRecordingBackend
     @ObservationIgnored private let deliveryService: DictationDeliveryService
     private var target: DictationCapturedTarget?
+    @ObservationIgnored private var captureFailure: DictationCaptureFailure?
 
     /// The intended destination, never a claim that Finish has already delivered the text.
     var recordingDestination: LocalizedStringResource? {
@@ -497,6 +498,7 @@ final class DictationCoordinator {
             (capturedContext?.availability == .nearbyText ? "Nearby text" : "App context")
         switch startCapture.target {
         case .ready(let captured):
+            captureFailure = nil
             target = captured
             switch captured.strategy {
             case .qualifiedTextEdit:
@@ -507,6 +509,7 @@ final class DictationCoordinator {
                 message = "Choose Finish to paste into \(captured.descriptor.appName)."
             }
         case .unavailable(let reason):
+            captureFailure = longRecording ? nil : reason
             destinationLabel = "Copy after recording"
             message = reason.message
         }
@@ -604,6 +607,7 @@ final class DictationCoordinator {
             guard let self else { return }
             var deliveryAttempted = false
             var deliveryOutcome: DictationDeliveryOutcome?
+            var copyReason = self.captureFailure?.explanation
             var clipboardMustBeKept = false
             var observationContext: (DictationCapturedTarget, DictationTextRevision, UUID)?
             do {
@@ -665,6 +669,7 @@ final class DictationCoordinator {
                     case .pasted: status = .pasted
                     }
                     deliveryOutcome = receipt.outcome
+                    copyReason = receipt.message
                     clipboardMustBeKept = receipt.clipboardMustBeKept == true
                     self.deliveredOnFinish = receipt.outcome == .confirmed || receipt.outcome == .pasted
                     self.message = receipt.message + (self.cleanupFailureReason == nil ? "" : Self.cleanupFailedNote)
@@ -690,7 +695,7 @@ final class DictationCoordinator {
                 self.state = .ready
                 if !self.deliveredOnFinish {
                     self.copyIfNotInserted(after: deliveryOutcome, clipboardMustBeKept: clipboardMustBeKept,
-                        confirmation: (self.cleanupFailureReason == nil ? "" : "Cleanup failed. Keystorm used the original transcript. ") +
+                        reason: copyReason, confirmation: (self.cleanupFailureReason == nil ? "" : "Cleanup failed. Keystorm used the original transcript. ") +
                             "Copied. Press ⌘V to paste.")
                 }
                 // The text is complete as far as the speech model went; say where it may not be.
@@ -743,8 +748,8 @@ final class DictationCoordinator {
                         failure: error.localizedDescription)
                 } else if !deliveryAttempted {
                     // Nothing was handed to the destination, so the saved text is copied like any other result.
-                    self.copyIfNotInserted(after: nil, confirmation: error.localizedDescription +
-                        " Copied. Press ⌘V to paste.")
+                    self.copyIfNotInserted(after: nil, reason: error.localizedDescription,
+                                           confirmation: "Copied. Press ⌘V to paste.")
                 }
             }
             if let (destination, source, deliveryID) = observationContext {
@@ -868,6 +873,7 @@ final class DictationCoordinator {
         self.handle = handle
         captureMode = metadata.captureMode ?? .verbatim
         recordingPurpose = metadata.purpose ?? .quick
+        captureFailure = nil
         clearCapturedContext()
         releaseTarget()
         revision = pendingEdits[handle.takeID] ?? metadata.textRevision
@@ -1100,13 +1106,14 @@ final class DictationCoordinator {
     /// its own staged result on the clipboard. Long recordings stay in the editor.
     /// A clipboard that could not be backed up for a paste is never replaced automatically either: the user copies.
     private func copyIfNotInserted(after outcome: DictationDeliveryOutcome?, clipboardMustBeKept: Bool = false,
-                                   confirmation: String) {
+                                   reason: String?, confirmation: String) {
         guard preferences.copyWhenNotInserted, recordingPurpose == .quick, !Task.isCancelled, !clipboardMustBeKept,
               outcome == nil || outcome == .failed || outcome == .targetChanged else { return }
-        copyResult(confirmation: confirmation, announces: true)
+        let status = reason.map { "\($0) \(confirmation)" } ?? confirmation
+        copyResult(confirmation: status, announces: true, detail: status)
     }
 
-    private func copyResult(confirmation: String, announces: Bool) {
+    private func copyResult(confirmation: String, announces: Bool, detail: String? = nil) {
         guard state == .ready, !isTransitioning, let handle, let revision,
               resultText.utf8.elementsEqual(revision.text.utf8),
               !resultText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
@@ -1133,7 +1140,8 @@ final class DictationCoordinator {
                     self.announceStatus(confirmation)
                 }
                 try await self.backend.dictationSave(handle, state: .ready, revision: revision,
-                    delivery: DictationDelivery(requestID: UUID(), textRevisionID: revision.id, targetLabel: "Clipboard", state: .copied), failure: nil)
+                    delivery: DictationDelivery(requestID: UUID(), textRevisionID: revision.id, targetLabel: "Clipboard",
+                                                state: .copied, detail: detail), failure: nil)
             } catch { self.message = error.localizedDescription }
         }
     }

@@ -354,6 +354,32 @@ struct DictationPasteFallbackTests {
         #expect(adapter.snapshotReads == 0)
     }
 
+    @Test("Codex retries composer discovery while the original thread is still focused")
+    func delayedCodexThreadComposer() async throws {
+        let adapter = codexWithoutFocus()
+        adapter.focusThrows = false
+        adapter.fieldMetadata.role = "AXGroup"
+        adapter.fieldMetadata.subrole = "AXLandmarkRegion"
+        let editor = PasteFallbackField()
+        let clock = WarmUpTestClock()
+        clock.onSleep = { count in
+            if count == 1 { adapter.composer = editor }
+            if count == 2 {
+                adapter.field = editor
+                adapter.fieldMetadata.role = "AXTextArea"
+                adapter.fieldMetadata.subrole = nil
+            }
+        }
+        let service = makeService(adapter, warmUp: clock.warmUp())
+        let target = try await readyTarget(service)
+        #expect(adapter.focusRequests == 2)
+        #expect(clock.sleeps.count == 2)
+        let receipt = await service.deliver("Hallo", to: target, deliveryID: UUID())
+        #expect(receipt.outcome == .pasted)
+        #expect(adapter.performCount == 1)
+        #expect(adapter.snapshotReads == 0)
+    }
+
     @Test("An unidentified Codex field never becomes a destination", arguments: ["noCaret", "wrongProcess", "terminal", "unrelatedRegion"])
     func codexUnsafeDestination(_ kind: String) async {
         let adapter = codexWithoutFocus()
@@ -366,10 +392,12 @@ struct DictationPasteFallbackTests {
             adapter.fieldMetadata.role = "AXGroup"
             adapter.fieldMetadata.subrole = "AXLandmarkRegion"
         }
-        let service = makeService(adapter)
+        let clock = WarmUpTestClock()
+        let warmUp = clock.warmUp()
+        let service = makeService(adapter, warmUp: warmUp)
         let result = await service.captureTarget(pasteIntoOtherApps: true)
         #expect(captureFailure(result) != nil)
-        #expect(adapter.focusRequests == (kind == "unrelatedRegion" ? 1 : 0))
+        #expect(adapter.focusRequests == (kind == "unrelatedRegion" ? 1 + warmUp.maximumWaitedPolls : 0))
         #expect(adapter.performCount == 0)
         #expect(adapter.snapshotReads == 0)
     }
@@ -1586,7 +1614,7 @@ struct DictationPasteFallbackTests {
         // Nothing was pasted, so the finished text is copied for a manual paste into the terminal.
         #expect(backend.deliveries.map(\.state) == [.copied])
         #expect(pasteboard.board.string(forType: .string) == backend.revision.text)
-        #expect(coordinator.message == "Copied. Press ⌘V to paste.")
+        #expect(coordinator.message == DictationCaptureFailure.copyOnlyApplication.explanation + " Copied. Press ⌘V to paste.")
     }
 
     @Test("Paste into other apps defaults on, persists explicitly, and restores from the store")

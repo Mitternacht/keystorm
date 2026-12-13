@@ -518,8 +518,28 @@ struct DictationCoordinatorTests {
         let receipt = try #require(rig.backend.metadata?.delivery)
         #expect(receipt.state == .copied)
         #expect(receipt.textRevisionID == rig.backend.completedRevision.id)
-        #expect(rig.coordinator.message == "Copied. Press ⌘V to paste.")
+        let status = "Accessibility access is off. Copied. Press ⌘V to paste."
+        #expect(rig.coordinator.message == status)
+        #expect(receipt.detail == status)
         #expect(!rig.coordinator.deliveredOnFinish)
+    }
+
+    @Test("A destination change at Finish copies once and preserves the refusal")
+    func changedDestinationCopyPreservesRefusal() async throws {
+        let rig = CoordinatorRig()
+        rig.coordinator.toggle()
+        await rig.coordinator.waitUntilSettled()
+        rig.adapter.field = CoordinatorField()
+        rig.coordinator.toggle()
+        await rig.coordinator.waitUntilSettled()
+
+        #expect(rig.adapter.writeCount == 0)
+        #expect(rig.pasteboard.string(forType: .string) == rig.backend.completedRevision.text)
+        let attempt = try #require(rig.backend.saved.first(where: { $0.delivery?.state == .targetChanged })?.delivery)
+        let copy = try #require(rig.backend.metadata?.delivery)
+        #expect(copy.state == .copied)
+        #expect(copy.detail == rig.coordinator.message)
+        #expect(copy.detail == (try #require(attempt.detail)) + " Copied. Press ⌘V to paste.")
     }
 
     @Test("With Copy when not inserted off, the finished text stays in Keystorm and the clipboard is untouched")
