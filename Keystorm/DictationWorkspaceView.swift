@@ -9,6 +9,7 @@ struct DictationWorkspaceView: View {
     @Environment(\.openWindow) private var openWindow
     @State private var showDeveloperBriefs = false
     @State private var initialized = false
+    @AppStorage(DeveloperBriefsPreference.storageKey) private var developerBriefsEnabled = false
 
     var body: some View {
         Group {
@@ -32,7 +33,7 @@ struct DictationWorkspaceView: View {
                 ProgressView("Opening saved documents…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if initialized, let coordinator = interactions.dictation {
                 DictationMainWorkspace(model: model, interactions: interactions, coordinator: coordinator,
-                    openDeveloperBriefs: {
+                    openDeveloperBriefs: !developerBriefsEnabled ? nil : {
                         Task {
                             guard !coordinator.reservesCapture, !coordinator.isTransitioning else { return }
                             if await model.loadLegacyLibrary() { showDeveloperBriefs = true }
@@ -47,8 +48,16 @@ struct DictationWorkspaceView: View {
             interactions.configure(workspace: model) { openWindow(id: "workspace") }
             await model.initialize()
             initialized = true
-            // Apply the retention setting at launch, after the workspace is usable.
-            await model.applyDictationRetention(DictationRetention.load())
+            // Opening the window also applies the storage settings, after the workspace is usable.
+            await model.applyStoragePolicy()
+        }
+        // Turning Developer briefs off in Settings returns the window to dictation.
+        .onChange(of: developerBriefsEnabled) { _, enabled in
+            guard !enabled, showDeveloperBriefs, !model.isRecording, !model.isCaptureTransitioning else { return }
+            Task {
+                await model.leaveLegacyLibrary()
+                showDeveloperBriefs = false
+            }
         }
         .frame(minWidth: 920, minHeight: 650)
         #if DEBUG
@@ -71,8 +80,7 @@ private struct DictationMainWorkspace: View {
     @Bindable var model: WorkspaceModel
     @Bindable var interactions: AppInteractionController
     @Bindable var coordinator: DictationCoordinator
-    let openDeveloperBriefs: () -> Void
-    @State private var showModels = false
+    let openDeveloperBriefs: (() -> Void)?
     @State private var showDictionary = false
     @State private var showRecordingTools = false
     @State private var recordingToolsHandle: DictationRecordingHandle?
@@ -117,28 +125,11 @@ private struct DictationMainWorkspace: View {
                 .disabled(coordinator.hasActiveRecording || coordinator.isTransitioning ||
                     model.isRecording || model.isCaptureTransitioning)
             }
-            // Related items share one system glass group; fixed spacers separate the groups.
-            ToolbarSpacer(.fixed, placement: .primaryAction)
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button { showModels = true } label: {
-                    Label("Local models", systemImage: "cpu")
-                }
-                .help("Manage the models stored on this Mac")
-                Menu {
-                    Button("Allow insertion into apps…") { coordinator.requestAccessibilityPermission() }
-                    Button("Open Accessibility settings…") { coordinator.openAccessibilitySettings() }
-                } label: {
-                    Label("Insertion access", systemImage: "keyboard")
-                }
-                .help("Manage permission to insert dictation into other apps")
-            }
+            // Related items share one system glass group; a fixed spacer separates Settings.
             ToolbarSpacer(.fixed, placement: .primaryAction)
             ToolbarItem(placement: .primaryAction) {
                 SettingsLink { Label("Settings", systemImage: "gearshape") }
             }
-        }
-        .sheet(isPresented: $showModels) {
-            ModelManagerView(model: model).frame(minWidth: 760, minHeight: 560)
         }
         .sheet(isPresented: $showRecordingTools) {
             if let handle = recordingToolsHandle {
@@ -221,7 +212,8 @@ private struct DictationSearchKey: Hashable {
 private struct DictationHistorySidebar: View {
     let model: WorkspaceModel
     let coordinator: DictationCoordinator
-    let openDeveloperBriefs: () -> Void
+    let openDeveloperBriefs: (() -> Void)?
+    @Environment(\.openSettings) private var openSettings
     @State private var selectionTask: Task<Void, Never>?
     @State private var selectionGeneration = UUID()
     /// Empty means "follow the open recording"; two or more rows select a batch to delete.
@@ -230,8 +222,6 @@ private struct DictationHistorySidebar: View {
     @State private var searchResults: [DictationHistoryHeader]?
     @State private var searchRevision = 0
     @State private var pendingDeletion: DictationDeletionRequest?
-    @State private var pendingRetention: DictationRetention?
-    @AppStorage(DictationRetention.storageKey) private var retentionRaw = DictationRetention.forever.rawValue
 
     private var isSearching: Bool { !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var visibleEntries: [DictationHistoryHeader] {
@@ -251,15 +241,6 @@ private struct DictationHistorySidebar: View {
                 guard ids.count == 1, let id = ids.first,
                       let entry = visibleEntries.first(where: { $0.stableID == id }) else { return }
                 select(entry.handle)
-            })
-    }
-
-    private var retentionBinding: Binding<DictationRetention> {
-        Binding(
-            get: { DictationRetention(rawValue: retentionRaw) ?? .forever },
-            set: { choice in
-                // A choice that deletes data on its own waits for a confirmation.
-                if choice.removesData { pendingRetention = choice } else { retentionRaw = choice.rawValue }
             })
     }
 
@@ -339,18 +320,6 @@ private struct DictationHistorySidebar: View {
         } message: {
             Text("The audio and transcript are permanently removed from this Mac. This can’t be undone.")
         }
-        .confirmationDialog(Text(pendingRetention?.title ?? DictationRetention.forever.title), isPresented: Binding(
-            get: { pendingRetention != nil },
-            set: { if !$0 { pendingRetention = nil } }
-        ), titleVisibility: .visible) {
-            Button("Apply", role: .destructive) {
-                if let choice = pendingRetention { applyRetention(choice) }
-                pendingRetention = nil
-            }
-            Button("Cancel", role: .cancel) { pendingRetention = nil }
-        } message: {
-            if let choice = pendingRetention { Text(choice.confirmationMessage) }
-        }
     }
 
     /// The floating layer under the history list. Every control is a system glass button; the container keeps
@@ -358,15 +327,20 @@ private struct DictationHistorySidebar: View {
     private var sidebarFooter: some View {
         GlassEffectContainer(spacing: 8) {
             VStack(alignment: .leading, spacing: 8) {
-                if listSelection.wrappedValue.count > 1 {
+                if visibleEntries.contains(where: { listSelection.wrappedValue.contains($0.stableID) }) {
                     HStack {
-                        Text("\(listSelection.wrappedValue.count) selected")
-                            .font(.callout).foregroundStyle(.secondary)
+                        if listSelection.wrappedValue.count > 1 {
+                            Text("\(listSelection.wrappedValue.count) selected")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
                         Spacer()
-                        Button("Delete…", role: .destructive) { requestDelete(ids: listSelection.wrappedValue) }
-                            .buttonStyle(.glass)
-                            .disabled(isLocked || model.isDeletingDictationHistory)
-                            .accessibilityIdentifier("dictation.history.deleteSelected")
+                        Button(role: .destructive) { requestDelete(ids: listSelection.wrappedValue) } label: {
+                            Label(listSelection.wrappedValue.count > 1 ? "Delete…" : "Delete Dictation…", systemImage: "trash")
+                        }
+                        .buttonStyle(.glass)
+                        .disabled(isLocked || model.isDeletingDictationHistory)
+                        .help("Permanently deletes the selected dictation’s audio and text")
+                        .accessibilityIdentifier("dictation.history.deleteSelected")
                     }
                 }
                 if let error = model.historyError {
@@ -390,13 +364,15 @@ private struct DictationHistorySidebar: View {
                     .accessibilityIdentifier("dictation.history.checkLibrary")
                     if model.isCheckingHistory { ProgressView().controlSize(.small) }
                 }
-                Button(action: openDeveloperBriefs) {
-                    Label("Developer briefs", systemImage: "doc.text")
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                if let openDeveloperBriefs {
+                    Button(action: openDeveloperBriefs) {
+                        Label("Developer briefs", systemImage: "doc.text")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.glass)
+                    .disabled(coordinator.hasActiveRecording || coordinator.isTransitioning)
+                    .accessibilityIdentifier("dictation.openLegacy")
                 }
-                .buttonStyle(.glass)
-                .disabled(coordinator.hasActiveRecording || coordinator.isTransitioning)
-                .accessibilityIdentifier("dictation.openLegacy")
             }
         }
         .padding(12)
@@ -404,15 +380,13 @@ private struct DictationHistorySidebar: View {
 
     private var historyMenu: some View {
         Menu {
-            Picker("Keep recordings", selection: retentionBinding) {
-                ForEach(DictationRetention.allCases) { option in
-                    Text(option.title).tag(option)
-                }
-            }
-            .pickerStyle(.inline)
-            Divider()
-            Button("Delete all dictations…", role: .destructive) { pendingDeletion = .all }
+            Button("Delete All Dictations…", role: .destructive) { pendingDeletion = .all }
                 .disabled(isLocked || model.isDeletingDictationHistory || model.dictationHistoryEntries.isEmpty)
+            Divider()
+            Button("Automatic Deletion & Storage…") {
+                SettingsTab.privacy.select()
+                openSettings()
+            }
         } label: {
             Label("History options", systemImage: "ellipsis.circle")
         }
@@ -458,15 +432,6 @@ private struct DictationHistorySidebar: View {
                !model.dictationHistoryEntries.contains(where: { $0.stableID == currentKey }) {
                 coordinator.newDraft()
             }
-            report(result)
-        }
-    }
-
-    private func applyRetention(_ choice: DictationRetention) {
-        retentionRaw = choice.rawValue
-        Task {
-            let result = await model.applyDictationRetention(choice)
-            searchRevision += 1
             report(result)
         }
     }
@@ -551,9 +516,6 @@ private struct DictationEditorPane: View {
                 VStack(alignment: .leading, spacing: 16) {
                     DictationModeSummary(preferences: coordinator.preferences,
                         captureMode: coordinator.hasActiveRecording ? coordinator.captureMode : nil)
-                    DictationContextControl(preferences: coordinator.preferences,
-                        status: coordinator.contextStatus,
-                        isLocked: coordinator.hasActiveRecording || coordinator.isTransitioning)
                 }
                 // Status and progress sit above the transcript so nothing but text ends at the bottom edge.
                 DictationStatusLine(message: model.isLoadingHistorySelection ? "Opening saved recording…" : coordinator.message,
@@ -662,50 +624,6 @@ private struct DictationModePicker: View {
     }
 }
 
-private struct DictationContextControl: View {
-    @Bindable var preferences: DictationPreferences
-    let status: String
-    let isLocked: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                Label("Context", systemImage: "text.viewfinder")
-                    .font(.callout)
-                Picker("Context access", selection: $preferences.contextMode) {
-                    ForEach(DictationContextMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                }
-                .labelsHidden().fixedSize()
-                .accessibilityIdentifier("dictation.context.mode")
-                if preferences.contextMode != .off {
-                    Picker("Formatting profile", selection: $preferences.contextProfile) {
-                        ForEach(DictationContextProfileSelection.allCases) { profile in
-                            Text(profile.title).tag(profile)
-                        }
-                    }
-                    .labelsHidden().fixedSize()
-                    .accessibilityIdentifier("dictation.context.profile")
-                }
-                Spacer(minLength: 8)
-                if isLocked {
-                    Text(status).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        .accessibilityIdentifier("dictation.context.status")
-                }
-            }
-            .disabled(isLocked)
-            if preferences.contextMode != .off {
-                Text(preferences.contextMode == .nearbyText
-                     ? "Keystorm briefly uses nearby text to choose punctuation."
-                     : "Keystorm uses the app’s formatting rules without reading the field for context.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        }
-        .help("Keystorm checks context once when you start recording. It only affects formatting.")
-    }
-}
-
 private struct DictationPaneHeader: View {
     let state: DictationFlowState
     let destinationLabel: String
@@ -724,7 +642,6 @@ private struct DictationPaneHeader: View {
                 }
             }
             HStack(spacing: 16) {
-                Label("English + Deutsch", systemImage: "globe")
                 Label(outputMode.displayTitle, systemImage: "text.alignleft")
                     .accessibilityIdentifier("dictation.outputMode")
                 Label("On this Mac", systemImage: "lock")

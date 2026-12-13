@@ -349,22 +349,22 @@ struct DictationHistoryDeletionTests {
              fixture.session(text: "Old paused", date: now.addingTimeInterval(-50 * day), state: .paused)]
         }) { _, model, sessions, store in
             #expect(model.dictationHistoryEntries.count == 3)
-            let untouched = await model.applyDictationRetention(.forever, now: now)
+            let untouched = await model.applyStoragePolicy(.keepEverything, now: now)
             #expect(untouched.isEmpty && model.dictationHistoryEntries.count == 3)
 
-            let result = await model.applyDictationRetention(.days30, now: now)
+            let result = await model.applyStoragePolicy(.init(history: .days30, audio: .keep), now: now)
             #expect(result.deleted == 1 && result.failed == 0)
             #expect(Set(model.dictationHistoryEntries.map(\.sessionID)) == [sessions[0].id, sessions[2].id])
             let stillThere = try await store.containsSession(sessions[1].id)
             #expect(!stillThere)
 
-            let week = await model.applyDictationRetention(.days7, now: now.addingTimeInterval(10 * day))
+            let week = await model.applyStoragePolicy(.init(history: .days7, audio: .keep), now: now.addingTimeInterval(10 * day))
             #expect(week.deleted == 1)
             #expect(model.dictationHistoryEntries.map(\.sessionID) == [sessions[2].id])
         }
     }
 
-    @Test("Don't keep audio removes finished audio but keeps every transcript in the history")
+    @Test("Deleting audio after transcription removes finished audio but keeps every transcript in the history")
     func workspaceRetentionWithoutAudio() async throws {
         let now = Date()
         var audioURLs: [UUID: URL] = [:]
@@ -378,7 +378,7 @@ struct DictationHistoryDeletionTests {
             }
             let newestAudio = try #require(audioURLs[sessions[0].id])
             let olderAudio = try #require(audioURLs[sessions[1].id])
-            let result = await model.applyDictationRetention(.noAudio, now: now)
+            let result = await model.applyStoragePolicy(.init(history: .forever, audio: .deleteAfterTranscription), now: now)
             #expect(result.deleted == 1 && result.failed == 0)
             // The dictation from seconds ago keeps its audio for Retry; the older one loses it.
             #expect(FileManager.default.fileExists(atPath: newestAudio.path))
@@ -389,11 +389,50 @@ struct DictationHistoryDeletionTests {
             #expect(stored.dictation?.recordings.first?.textRevision?.text == "Earlier today")
 
             // Later, when the grace period has passed, the newest goes too.
-            let later = await model.applyDictationRetention(.noAudio, now: now.addingTimeInterval(DictationRetention.audioGraceSeconds + 60))
+            let later = await model.applyStoragePolicy(.init(history: .forever, audio: .deleteAfterTranscription),
+                                                   now: now.addingTimeInterval(DictationRetention.audioGraceSeconds + 60))
             #expect(later.deleted == 1)
             #expect(!FileManager.default.fileExists(atPath: newestAudio.path))
             #expect(model.dictationHistoryEntries.count == 2)
             _ = fixture
+        }
+    }
+
+    @Test("Both settings apply together: old dictations go, the rest lose their audio")
+    func workspaceRetentionCombined() async throws {
+        let now = Date()
+        let day: TimeInterval = 86_400
+        try await withWorkspace(sessions: { fixture in
+            [fixture.session(text: "Yesterday", date: now.addingTimeInterval(-1 * day)),
+             fixture.session(text: "Last month", date: now.addingTimeInterval(-40 * day))]
+        }, audio: true) { _, model, sessions, store in
+            let recentAudio = try await store.audioDirectory(sessions[0].id)
+                .appendingPathComponent(try #require(sessions[0].segments.first).fileName)
+            let result = await model.applyStoragePolicy(.init(history: .days30, audio: .deleteAfterTranscription), now: now)
+            #expect(result.deleted == 2 && result.failed == 0)
+            #expect(model.dictationHistoryEntries.map(\.sessionID) == [sessions[0].id])
+            #expect(!FileManager.default.fileExists(atPath: recentAudio.path))
+            #expect(try await store.loadSession(sessions[0].id)?.dictation?.recordings.first?.textRevision?.text == "Yesterday")
+        }
+    }
+
+    @Test("Audio deletion reaches every finished dictation, past the first page of 200")
+    func workspaceAudioRetentionPagesPastFirstPage() async throws {
+        let now = Date()
+        try await withWorkspace(sessions: { fixture in
+            (0..<205).map { index in
+                fixture.session(text: "Dictation \(index)", date: now.addingTimeInterval(-3_600 - Double(index) * 60))
+            }
+        }, audio: true) { _, model, sessions, store in
+            let policy = DictationStoragePolicy(history: .forever, audio: .deleteAfterTranscription)
+            let first = await model.applyStoragePolicy(policy, now: now)
+            #expect(first.deleted == 205 && first.failed == 0)
+            // The newest dictation sits past the first page of the oldest 200, and still lost its audio.
+            let newest = try #require(sessions.first)
+            let directory = try await store.audioDirectory(newest.id)
+            #expect((try FileManager.default.contentsOfDirectory(atPath: directory.path)).isEmpty)
+            let again = await model.applyStoragePolicy(policy, now: now)
+            #expect(again.deleted == 0 && again.failed == 0)
         }
     }
 
@@ -411,22 +450,40 @@ struct DictationHistoryDeletionTests {
         #expect(DictationRetention.load(from: defaults) == .days30)
         defaults.set("someFutureValue", forKey: DictationRetention.storageKey)
         #expect(DictationRetention.load(from: defaults) == .forever)
-        #expect(DictationRetention.allCases.map(\.rawValue) == ["forever", "days90", "days30", "days7", "noAudio"])
+        #expect(DictationRetention.allCases.map(\.rawValue) == ["forever", "days90", "days30", "days7"])
+        #expect(AudioRetention.load(from: defaults) == .keep)
+        AudioRetention.deleteAfterTranscription.save(to: defaults)
+        #expect(DictationStoragePolicy.load(from: defaults) == .init(history: .forever, audio: .deleteAfterTranscription))
+    }
+
+    @Test("The earlier single setting's Don't keep audio becomes keep dictations, delete audio")
+    func legacyNoAudioMigrates() throws {
+        let suiteName = "Keystorm.DictationHistoryDeletionTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set("noAudio", forKey: DictationRetention.storageKey)
+        #expect(DictationStoragePolicy.load(from: defaults) == .init(history: .forever, audio: .deleteAfterTranscription))
+        #expect(defaults.string(forKey: DictationRetention.storageKey) == "forever")
+        #expect(defaults.string(forKey: AudioRetention.storageKey) == "deleteAfterTranscription")
+        // Later changes to how long dictations are kept leave the audio choice alone.
+        DictationRetention.days30.save(to: defaults)
+        #expect(DictationStoragePolicy.load(from: defaults) == .init(history: .days30, audio: .deleteAfterTranscription))
     }
 
     @Test("Each retention choice describes what it removes and when")
     func retentionCutoffs() {
         let now = Date(timeIntervalSinceReferenceDate: 1_000_000)
         #expect(DictationRetention.forever.deletionCutoff(now: now) == nil)
-        #expect(DictationRetention.forever.audioCutoff(now: now) == nil)
+        #expect(AudioRetention.keep.audioCutoff(now: now) == nil)
         #expect(!DictationRetention.forever.removesData)
         #expect(DictationRetention.days90.deletionCutoff(now: now) == now.addingTimeInterval(-90 * 86_400))
         #expect(DictationRetention.days30.deletionCutoff(now: now) == now.addingTimeInterval(-30 * 86_400))
         #expect(DictationRetention.days7.deletionCutoff(now: now) == now.addingTimeInterval(-7 * 86_400))
-        #expect(DictationRetention.days7.audioCutoff(now: now) == nil)
-        #expect(DictationRetention.noAudio.deletionCutoff(now: now) == nil)
-        #expect(DictationRetention.noAudio.audioCutoff(now: now) == now.addingTimeInterval(-DictationRetention.audioGraceSeconds))
-        #expect([DictationRetention.days90, .days30, .days7, .noAudio].allSatisfy { $0.removesData })
+        #expect(AudioRetention.deleteAfterTranscription.audioCutoff(now: now) == now.addingTimeInterval(-DictationRetention.audioGraceSeconds))
+        #expect([DictationRetention.days90, .days30, .days7].allSatisfy { $0.removesData })
+        #expect(AudioRetention.deleteAfterTranscription.removesData && !AudioRetention.keep.removesData)
+        #expect(!DictationStoragePolicy.keepEverything.removesData)
+        #expect(DictationStoragePolicy(history: .forever, audio: .deleteAfterTranscription).removesData)
     }
 
     // MARK: Helpers

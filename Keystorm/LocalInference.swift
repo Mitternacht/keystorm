@@ -98,7 +98,7 @@ actor LocalInference {
                      identity: identity)
     }
 
-    /// There is no in-app uninstall. A model removed from disk no longer needs its generated prefixes.
+    /// A text model removed from disk (by Remove, or by hand) no longer needs its generated prefixes.
     func removeOrphanedTextPrefixes() {
         let manager = FileManager.default
         guard !manager.fileExists(atPath: directory(ModelCatalog.primaryText).path) else { return }
@@ -129,6 +129,34 @@ actor LocalInference {
     func configuration(for model: ModelDescriptor) throws -> ProcessingConfiguration {
         guard isInstalled(model) else { throw failure("Install \(model.displayName) before processing.") }
         return try readReceipt(model)
+    }
+
+    /// Explicit user action. The folder is renamed away first, so a half-deleted model never looks installed.
+    func uninstall(_ model: ModelDescriptor) async throws {
+        guard model.installable else { return }
+        guard !operationInProgress else { throw failure("Wait for the current model operation to finish.") }
+        operationInProgress = true
+        defer { operationInProgress = false }
+        await releaseSpeech()
+        await releaseText()
+        verifiedFingerprints[model.id] = nil
+        let destination = directory(model)
+        if FileManager.default.fileExists(atPath: destination.path) {
+            let removing = modelDirectory.appendingPathComponent(".removing-\(model.id)-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.moveItem(at: destination, to: removing)
+            try? FileManager.default.removeItem(at: removing)
+        }
+        if model.purpose == .text { removeOrphanedTextPrefixes() }
+    }
+
+    /// Download staging, replaced copies and half-removed models left by an install or removal that was
+    /// interrupted (a quit, a crash). Called at startup, before any model operation can run.
+    func removeAbandonedStaging() {
+        guard !operationInProgress else { return }
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: modelDirectory.path)) ?? []
+        for name in names where [".partial-", ".replaced-", ".removing-"].contains(where: name.hasPrefix) {
+            try? FileManager.default.removeItem(at: modelDirectory.appendingPathComponent(name, isDirectory: true))
+        }
     }
 
     /// Explicit user action. Staging directories never count as installed models.

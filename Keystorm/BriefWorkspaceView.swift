@@ -77,9 +77,9 @@ struct ContentView: View {
                 Button { showSources = true } label: { Label("Sources", systemImage: "waveform.and.magnifyingglass") }
                     .accessibilityIdentifier("openSources")
                 Menu {
-                    Button("Local models…") { showModels = true }
+                    Button("Models…") { showModels = true }
                     Button("Project vocabulary…") { showDictionary = true }
-                    Button("Shortcuts & settings…") { openSettings() }
+                    Button("Settings…") { openSettings() }
                     Divider()
                     Button("Show Trash…") { showTrash = true }
                 } label: { Label("Settings", systemImage: "slider.horizontal.3") }
@@ -95,7 +95,7 @@ struct ContentView: View {
         .sheet(isPresented: $showSources) { BriefSourcesPanel(model: model) }
         .sheet(isPresented: $showRecordings) { BriefRecordingsSheet(model: model, interactions: interactions) }
         .sheet(isPresented: $showTrash) { BriefTrashSheet(model: model) }
-        .sheet(isPresented: $showModels) { ModelManagerView(model: model).frame(minWidth: 760, minHeight: 560) }
+        .sheet(isPresented: $showModels) { ModelSettingsSheet(model: model) }
         .sheet(isPresented: $showDictionary) { DictionaryView(model: model).frame(minWidth: 650, minHeight: 500) }
         .sheet(isPresented: $showReview) { BriefFinishReview(model: model) }
         .alert("Keystorm", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {

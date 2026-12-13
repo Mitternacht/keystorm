@@ -1,25 +1,58 @@
 import AppKit
+import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
+
+/// The Settings tabs. The selection is stored, so another window can open Settings on a given tab.
+enum SettingsTab: String, CaseIterable, Identifiable {
+    case general, dictation, shortcuts, models, privacy, advanced
+
+    var id: String { rawValue }
+    static let storageKey = "settings.selectedTab.v1"
+
+    /// Makes this tab the one Settings shows next. Pair it with `openSettings`.
+    func select(in defaults: UserDefaults = .standard) { defaults.set(rawValue, forKey: Self.storageKey) }
+}
 
 struct KeystormSettings: View {
     @Bindable var model: WorkspaceModel
     @Bindable var interactions: AppInteractionController
+    @Bindable var presentation: AppPresentation
+    @AppStorage(SettingsTab.storageKey) private var selection: SettingsTab = .general
+
     var body: some View {
-        TabView {
-            Tab("Shortcuts", systemImage: "command") { ShortcutSettingsView(manager: interactions.shortcuts) }
-            Tab("Dictation", systemImage: "text.insert") {
+        TabView(selection: $selection) {
+            Tab("General", systemImage: "gearshape", value: SettingsTab.general) {
+                GeneralSettingsView(presentation: presentation, coordinator: interactions.dictation)
+            }
+            Tab("Dictation", systemImage: "mic", value: SettingsTab.dictation) {
                 if let preferences = interactions.dictation?.preferences {
                     DictationDeliverySettingsView(preferences: preferences)
                 } else {
-                    ContentUnavailableView("Dictation is starting", systemImage: "mic",
-                        description: Text("Dictation settings appear once dictation is ready."))
+                    SettingsStartingView()
                 }
             }
-            Tab("Read-back", systemImage: "speaker.wave.2") { ReadbackSettingsView(readback: interactions.readback) }
-            Tab("Local models", systemImage: "cpu") { ModelManagerView(model: model) }
-            Tab("Performance", systemImage: "gauge.with.dots.needle.50percent") { BriefPerformanceView(model: model, shortcuts: interactions.shortcuts) }
-        }.frame(minWidth: 800, idealWidth: 850, minHeight: 580, idealHeight: 650)
+            Tab("Shortcuts", systemImage: "command", value: SettingsTab.shortcuts) {
+                ShortcutSettingsView(manager: interactions.shortcuts)
+            }
+            Tab("Models", systemImage: "cpu", value: SettingsTab.models) {
+                ModelSettingsView(model: model, preferences: interactions.dictation?.preferences)
+            }
+            Tab("Privacy & Storage", systemImage: "lock.shield", value: SettingsTab.privacy) {
+                PrivacyStorageSettingsView(model: model, coordinator: interactions.dictation)
+            }
+            Tab("Advanced", systemImage: "slider.horizontal.3", value: SettingsTab.advanced) {
+                AdvancedSettingsView(model: model, interactions: interactions)
+            }
+        }
+        .frame(minWidth: 680, idealWidth: 720, minHeight: 560, idealHeight: 640)
+    }
+}
+
+private struct SettingsStartingView: View {
+    var body: some View {
+        ContentUnavailableView("Keystorm is starting", systemImage: "mic",
+            description: Text("These settings appear once dictation is ready."))
     }
 }
 
@@ -34,65 +67,145 @@ extension View {
     }
 }
 
-/// Delivery preferences are snapshotted when a recording starts. Blocked apps and websites are read again at
-/// Finish, so blocking one during a recording still prevents writing to it.
-struct DictationDeliverySettingsView: View {
-    @Bindable var preferences: DictationPreferences
-    @AppStorage(DictationRetention.storageKey) private var retentionRaw = DictationRetention.forever.rawValue
+// MARK: General
 
-    private var retention: Binding<DictationRetention> {
-        Binding(get: { DictationRetention(rawValue: retentionRaw) ?? .forever },
-                set: { retentionRaw = $0.rawValue })
-    }
+struct GeneralSettingsView: View {
+    @Bindable var presentation: AppPresentation
+    let coordinator: DictationCoordinator?
+    @Environment(\.openWindow) private var openWindow
+    @State private var microphone = AVCaptureDevice.authorizationStatus(for: .audio)
+    @State private var accessibility = AXIsProcessTrusted()
 
     var body: some View {
         Form {
             Section {
+                LaunchAtLoginControl()
+                Toggle("Show Keystorm in the Dock", isOn: $presentation.showInDock)
+                    .accessibilityIdentifier("settings.showInDock")
+            } header: { Text("Startup") } footer: {
+                Text("Keystorm always stays in the menu bar. Your shortcuts work as soon as you sign in.")
+            }
+            Section {
+                PermissionRow(title: "Microphone", granted: microphone == .authorized,
+                    detail: "Needed to record. Keystorm uses it only while you dictate.") {
+                    Button("Open Microphone Settings…") {
+                        Self.openPrivacyPane("Privacy_Microphone")
+                    }
+                }
+                PermissionRow(title: "Accessibility", granted: accessibility,
+                    detail: "Lets Keystorm put your words into other apps. Without it, finished dictations go to the clipboard.") {
+                    if let coordinator {
+                        Button("Allow…") { coordinator.requestAccessibilityPermission() }
+                    }
+                    Button("Open Accessibility Settings…") { Self.openPrivacyPane("Privacy_Accessibility") }
+                }
+            } header: { Text("Permissions") } footer: {
+                Text("macOS asks you for each permission. You can change your answer in System Settings at any time.")
+            }
+            Section {
+                Button("Open Setup Assistant…") {
+                    openWindow(id: OnboardingWindow.id)
+                    NSApp.activate()
+                }
+            } header: { Text("Setup") } footer: {
+                Text("Walks you through models, permissions and shortcuts again.")
+            }
+        }
+        .formStyle(.grouped)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
+        .onAppear { refresh() }
+        .accessibilityIdentifier("generalSettings")
+    }
+
+    private func refresh() {
+        microphone = AVCaptureDevice.authorizationStatus(for: .audio)
+        accessibility = AXIsProcessTrusted()
+    }
+
+    /// Opens the pane only; the grant itself is always the person's to give.
+    private static func openPrivacyPane(_ anchor: String) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}
+
+private struct PermissionRow<Actions: View>: View {
+    let title: LocalizedStringResource
+    let granted: Bool
+    let detail: LocalizedStringResource
+    @ViewBuilder let actions: Actions
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            LabeledContent {
+                if granted {
+                    Label("Allowed", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                } else {
+                    Label("Not allowed", systemImage: "exclamationmark.circle")
+                        .foregroundStyle(.orange)
+                }
+            } label: {
+                Text(title)
+            }
+            Text(detail).settingsNote()
+            if !granted {
+                HStack { actions }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+// MARK: Dictation
+
+/// Delivery preferences are snapshotted when a recording starts. Blocked apps and websites are read again at
+/// Finish, so blocking one during a recording still prevents writing to it.
+struct DictationDeliverySettingsView: View {
+    @Bindable var preferences: DictationPreferences
+
+    var body: some View {
+        Form {
+            Section {
+                Picker("Style for new dictations", selection: $preferences.mode) {
+                    ForEach(DictationQuickMode.allCases) { mode in Text(mode.title).tag(mode) }
+                }
+                .accessibilityIdentifier("dictation.settings.mode")
+                Text(preferences.mode.detail).settingsNote()
+                Picker("Use context", selection: $preferences.contextMode) {
+                    ForEach(DictationContextMode.allCases) { mode in Text(mode.title).tag(mode) }
+                }
+                .accessibilityIdentifier("dictation.context.mode")
+                if preferences.contextMode != .off {
+                    Picker("Formatting", selection: $preferences.contextProfile) {
+                        ForEach(DictationContextProfileSelection.allCases) { profile in Text(profile.title).tag(profile) }
+                    }
+                    .accessibilityIdentifier("dictation.context.profile")
+                }
+                Text(contextNote).settingsNote()
+            } header: { Text("Style") } footer: {
+                Text("You can also switch style in the Keystorm window’s toolbar. App presets below choose a style for specific apps.")
+            }
+            Section {
                 Toggle("Paste into other apps", isOn: $preferences.pasteIntoOtherApps)
                     .accessibilityHint("Pastes finished dictation into the text field where you started recording.")
                     .accessibilityIdentifier("dictation.pasteIntoOtherApps")
-                Text("Keep the cursor in the field where you started. Keystorm checks the result in TextEdit even when this setting is off. In other apps, check that your words appeared before pasting again.")
-                    .settingsNote()
-                Text("Keystorm skips password fields and terminals it recognizes, including those inside editors. If it can’t verify the field, you can copy the text from Keystorm. Changes apply to your next recording.")
-                    .settingsNote()
-                Text("Keystorm restores your clipboard after a confirmed paste. If the paste is uncertain, your dictation may stay on the clipboard.")
+                Text("Keystorm pastes into the field where you started and puts your clipboard back afterwards. It never pastes into password fields or terminals.")
                     .settingsNote()
                 Toggle("Copy when not inserted", isOn: $preferences.copyWhenNotInserted)
                     .accessibilityHint("Copies finished dictation to the clipboard when it wasn't inserted or pasted.")
                     .accessibilityIdentifier("dictation.copyWhenNotInserted")
-                Text("If nothing was inserted, Keystorm copies your text so you can paste it with ⌘V. It skips this step for long recordings, uncertain pastes and clipboards it couldn’t back up.")
+                Text("If your words couldn’t be inserted, they go to the clipboard so you can paste them with ⌘V.")
                     .settingsNote()
-                Toggle("Spoken punctuation commands", isOn: $preferences.spokenFormattingCommands)
+                Toggle("Spoken punctuation", isOn: $preferences.spokenFormattingCommands)
                     .accessibilityHint("Turns spoken words like comma, new line and Absatz into punctuation and line breaks.")
                     .accessibilityIdentifier("dictation.spokenFormattingCommands")
-                Text("Say “comma” for a comma or “new line” for a line break. “Absatz” starts a paragraph. You can still use these words in a sentence.")
+                Text("Say “comma” for a comma or “new line” for a line break. “Absatz” starts a paragraph.")
                     .settingsNote()
-            } header: { Text("Delivery") }
-            Section {
-                Picker("Keep speech and text models loaded", selection: $preferences.keepModelLoaded) {
-                    ForEach(ModelResidencyPolicy.allCases) { policy in
-                        Text(policy.title).tag(policy)
-                    }
-                }
-                .accessibilityIdentifier("dictation.keepModelLoaded")
-            } header: { Text("Speed") } footer: {
-                Text(preferences.keepModelLoaded.detail)
+            } header: { Text("Inserting text") } footer: {
+                Text("Changes apply to your next dictation.")
             }
-            Section {
-                Picker("Keep dictation history", selection: retention) {
-                    ForEach(DictationRetention.allCases) { choice in
-                        Text(choice.title).tag(choice)
-                    }
-                }
-                .accessibilityIdentifier("dictation.historyRetention")
-            } header: { Text("History") } footer: {
-                Text("Applied at launch and after each dictation. Dictations still being recorded are never deleted.")
-            }
-            Section {
-                // Verbatim never runs a text model; the speech model's own number style reaches the field as is.
-                Text("In Verbatim, numbers stay as the speech model writes them. The model can write spoken numbers as digits: “fünf” becomes “5”.")
-                    .accessibilityIdentifier("dictation.verbatimNumbers")
-            } header: { Text("Verbatim") }
             DictationAppPresetsSection(preferences: preferences)
             DictationBlockedAppsSection(preferences: preferences)
             DictationBlockedWebsitesSection(preferences: preferences)
@@ -113,9 +226,85 @@ struct DictationDeliverySettingsView: View {
         .formStyle(.grouped)
         .accessibilityIdentifier("dictationSettings")
     }
+
+    private var contextNote: LocalizedStringResource {
+        switch preferences.contextMode {
+        case .off: "Keystorm formats your words the same way in every app."
+        case .application: "Keystorm adapts punctuation to the app you dictate into, without reading its text."
+        case .nearbyText: "Keystorm briefly reads the text around the cursor to choose punctuation. It is never saved."
+        }
+    }
 }
 
-struct BriefPerformanceView: View {
+// MARK: Advanced
+
+struct AdvancedSettingsView: View {
+    @Bindable var model: WorkspaceModel
+    @Bindable var interactions: AppInteractionController
+    @AppStorage(DeveloperBriefsPreference.storageKey) private var developerBriefs = false
+    @State private var showPerformance = false
+    @State private var exportError: String?
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Developer briefs", isOn: $developerBriefs)
+                    .disabled(model.isRecording || model.isCaptureTransitioning)
+                    .accessibilityIdentifier("settings.developerBriefs")
+            } footer: {
+                Text("An older workflow that turns recordings into structured documents. When it’s off, its window, shortcuts and read-back are hidden. Nothing is deleted.")
+            }
+            if developerBriefs {
+                ReadbackSettingsSections(readback: interactions.readback)
+            }
+            Section {
+                Button("Show Performance Details…") { showPerformance = true }
+                Button("Save Performance Report…") {
+                    savePerformanceReport(model: model) { exportError = $0 }
+                }
+            } header: { Text("Diagnostics") } footer: {
+                Text("Timings and memory use measured on this Mac. Reports never include recordings or text.")
+            }
+        }
+        .formStyle(.grouped)
+        .onChange(of: developerBriefs) { interactions.shortcuts.retryRegistration() }
+        .sheet(isPresented: $showPerformance) {
+            SettingsSheet(title: "Performance") {
+                PerformanceDetailsView(model: model, shortcuts: interactions.shortcuts)
+            }
+            .frame(minWidth: 720, minHeight: 560)
+        }
+        .alert("Could not save performance report",
+               isPresented: Binding(get: { exportError != nil }, set: { if !$0 { exportError = nil } })) {
+            Button("OK", role: .cancel) { exportError = nil }
+        } message: { Text(exportError ?? "") }
+    }
+}
+
+/// A sheet with a title and a Done button above its content.
+struct SettingsSheet<Content: View>: View {
+    let title: LocalizedStringResource
+    @ViewBuilder let content: Content
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        content
+            .safeAreaBar(edge: .top, spacing: 0) {
+                HStack {
+                    Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Button("Done") { dismiss() }
+                        .buttonStyle(.glassProminent)
+                        .keyboardShortcut(.cancelAction)
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 16)
+            }
+    }
+}
+
+/// Developer diagnostics: local timings and memory. Opened from Settings › Advanced.
+struct PerformanceDetailsView: View {
     @Bindable var model: WorkspaceModel
     @Bindable var shortcuts: ShortcutManager
     @State private var showRecentMeasurements = false
@@ -139,7 +328,7 @@ struct BriefPerformanceView: View {
                     measurements: model.performanceMeasurements,
                     isExpanded: $showRecentMeasurements
                 )
-                Text("Up to 128 samples per stage. Reports include hardware, models, timings, and memory, and exclude recordings and brief text.")
+                Text("Up to 128 samples per stage. Reports include hardware, models, timings and memory. They never include recordings or text.")
                     .settingsNote()
             }
             .padding(24)
@@ -266,12 +455,12 @@ private struct RuntimeMemoryMeasurements: View {
 }
 
 @MainActor
-private func savePerformanceReport(model: WorkspaceModel, onError: @escaping @MainActor (String) -> Void) {
+func savePerformanceReport(model: WorkspaceModel, onError: @escaping @MainActor (String) -> Void) {
     let panel = NSSavePanel()
     panel.allowedContentTypes = [.json]
     panel.nameFieldStringValue = "Keystorm-performance.json"
     panel.title = String(localized: "Save local performance report")
-    panel.message = String(localized: "Includes hardware, models, timings, and memory. Excludes recordings and brief text.")
+    panel.message = String(localized: "Includes hardware, models, timings and memory. Never includes recordings or text.")
     panel.begin { response in
         guard response == .OK, let url = panel.url else { return }
         Task {
@@ -280,44 +469,5 @@ private func savePerformanceReport(model: WorkspaceModel, onError: @escaping @Ma
                 try await Task.detached(priority: .utility) { try data.write(to: url, options: .atomic) }.value
             } catch { onError(error.localizedDescription) }
         }
-    }
-}
-
-struct KeystormQuickMenu: View {
-    @Bindable var model: WorkspaceModel
-    @Bindable var interactions: AppInteractionController
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.openSettings) private var openSettings
-
-    var body: some View {
-        Text("Keystorm").font(.headline)
-        Button("Show dictation") { openWindow(id: "workspace"); NSApp.activate() }
-        if let flow = interactions.dictation {
-            Button(flow.hasActiveRecording ? "Finish dictation" : "Start dictation") {
-                interactions.perform(.toggleDictation)
-            }.disabled(flow.isTransitioning)
-            if flow.state == .recording || flow.state == .paused {
-                Button(flow.state == .paused ? "Resume dictation" : "Pause dictation") {
-                    interactions.perform(.pauseResumeDictation)
-                }.disabled(flow.isTransitioning)
-            }
-            if flow.state == .ready {
-                Button("Copy result") { flow.copyResult() }.disabled(flow.isTransitioning || flow.resultText.isEmpty)
-            }
-        }
-        Divider()
-        Menu("Developer briefs") {
-            Button(model.isRecording ? "Pause take" : "Record material") { interactions.perform(.toggleRecording) }
-            Button("Record edit instruction") { interactions.perform(.recordEdit) }
-            Button("Read selected section") { interactions.readSelectedSection() }.disabled(model.isRecording)
-            if interactions.readback.isSpeaking {
-                Button(interactions.readback.isPaused ? "Resume read-back" : "Pause read-back") { interactions.readback.togglePause() }
-            }
-            Button("Update brief") { Task { await model.prepareBrief() } }.disabled(model.isBusy || model.isRecording)
-        }.disabled(interactions.dictation?.hasActiveRecording == true)
-        Divider()
-        OnboardingMenuCommand()
-        Button("Shortcuts & settings…") { openSettings() }
-        Button("Quit Keystorm") { NSApp.terminate(nil) }
     }
 }

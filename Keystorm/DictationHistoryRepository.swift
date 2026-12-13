@@ -255,8 +255,10 @@ struct DictationHistoryRepository {
 
     /// Finished sessions whose newest dictation is older than `cutoff`. A recording, paused, captured or
     /// processing take, or a session still marked as capturing, is never returned. With `readyOnly`
-    /// every take must also be Ready, which is what discarding audio needs.
-    func finishedSessionIDs(newestBefore cutoff: Date, readyOnly: Bool = false, limit: Int = 200) throws -> [UUID] {
+    /// every take must also be Ready, which is what discarding audio needs. `offset` pages through the
+    /// list, oldest first, for a pass whose earlier pages stay listed (audio already discarded).
+    func finishedSessionIDs(newestBefore cutoff: Date, readyOnly: Bool = false, limit: Int = 200,
+                            offset: Int = 0) throws -> [UUID] {
         guard cutoff.timeIntervalSinceReferenceDate.isFinite else { return [] }
         return try sessionIDs("""
             SELECT d.session_id FROM dictation_history d
@@ -266,8 +268,9 @@ struct DictationHistoryRepository {
             HAVING max(d.created_at)<? AND
                    sum(CASE WHEN d.state IN ('recording','paused','captured','processing') THEN 1 ELSE 0 END)=0 AND
                    (?=0 OR sum(CASE WHEN d.state<>'ready' THEN 1 ELSE 0 END)=0)
-            ORDER BY min(d.created_at) LIMIT ?
-            """, [.real(cutoff.timeIntervalSinceReferenceDate), .integer(readyOnly ? 1 : 0), .integer(Int64(limit))])
+            ORDER BY min(d.created_at), d.session_id LIMIT ? OFFSET ?
+            """, [.real(cutoff.timeIntervalSinceReferenceDate), .integer(readyOnly ? 1 : 0), .integer(Int64(limit)),
+                  .integer(Int64(max(0, offset)))])
     }
 
     private func sessionIDs(_ sql: String, _ values: [Value]) throws -> [UUID] {

@@ -13,7 +13,7 @@ final class RecordingHUDUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchEnvironment["KEYSTORM_UI_TEST_ROOT"] = root.path
         app.launchEnvironment["KEYSTORM_HUD_PREVIEW"] = "1"
-        app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-app.developerBriefs.v1", "YES"]
         defer {
             app.terminate()
             try? FileManager.default.removeItem(at: root)

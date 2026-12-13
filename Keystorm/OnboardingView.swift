@@ -319,7 +319,7 @@ private struct OnboardingModelsStep: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            OnboardingStepHeader(systemImage: OnboardingStep.models.systemImage, title: "Local models",
+            OnboardingStepHeader(systemImage: OnboardingStep.models.systemImage, title: "Models",
                 message: "Installing downloads verified model files. Recording, transcription and text processing stay on this Mac.")
             if let failure = model.modelCheckFailure {
                 // Startup could not read the installed models. Without this, the rows would say Checking for good.
