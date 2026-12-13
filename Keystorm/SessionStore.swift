@@ -670,11 +670,37 @@ actor SessionStore {
         }
     }
 
-    /// Frees what an interrupted deletion left in the holding folder. Nothing reads it; this only returns space.
-    func emptyPendingDeletions() {
-        let graveyard = root.appendingPathComponent(".pending-deletion", isDirectory: true)
-        for leftover in (try? FileManager.default.contentsOfDirectory(at: graveyard, includingPropertiesForKeys: nil)) ?? [] {
-            try? FileManager.default.removeItem(at: leftover)
+    private var pendingDeletionDirectory: URL {
+        root.appendingPathComponent(".pending-deletion", isDirectory: true)
+    }
+
+    /// A surviving catalog row means the deletion did not commit and the session folder must be restored.
+    func reconcilePendingDeletions() {
+        let holding = pendingDeletionDirectory
+        let files = FileManager.default
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        guard let holdingValues = try? holding.resourceValues(forKeys: keys),
+              holdingValues.isDirectory == true, holdingValues.isSymbolicLink == false,
+              let staged = try? files.contentsOfDirectory(at: holding, includingPropertiesForKeys: Array(keys)) else { return }
+        for entry in staged {
+            let name = entry.lastPathComponent
+            guard name.count == 73, name.dropFirst(36).first == "-",
+                  let id = UUID(uuidString: String(name.prefix(36))),
+                  UUID(uuidString: String(name.suffix(36))) != nil else { continue }
+            do {
+                let values = try entry.resourceValues(forKeys: keys)
+                guard values.isDirectory == true, values.isSymbolicLink == false else { continue }
+                if try catalog.containsSession(id) {
+                    let directory = root.appendingPathComponent("Sessions", isDirectory: true)
+                        .appendingPathComponent(id.uuidString, isDirectory: true)
+                    try requireContained(directory)
+                    try files.moveItem(at: entry, to: directory)
+                } else {
+                    try files.removeItem(at: entry)
+                }
+            } catch {
+                // A failed catalog read or a conflicting destination leaves the staged copy available.
+            }
         }
     }
 
@@ -686,12 +712,15 @@ actor SessionStore {
         let directory = root.appendingPathComponent("Sessions", isDirectory: true)
             .appendingPathComponent(id.uuidString, isDirectory: true)
         try requireContained(directory)
-        let graveyard = root.appendingPathComponent(".pending-deletion", isDirectory: true)
+        let holding = pendingDeletionDirectory
         var moved: URL?
         var attributes = stat()
         if lstat(directory.path, &attributes) == 0 {
-            try FileManager.default.createDirectory(at: graveyard, withIntermediateDirectories: true)
-            let target = graveyard.appendingPathComponent(id.uuidString + "-" + UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: holding, withIntermediateDirectories: true)
+            guard lstat(holding.path, &attributes) == 0, attributes.st_mode & S_IFMT == S_IFDIR else {
+                throw KeystormError.message("The pending deletion directory is unavailable.")
+            }
+            let target = holding.appendingPathComponent(id.uuidString + "-" + UUID().uuidString, isDirectory: true)
             try FileManager.default.moveItem(at: directory, to: target)
             moved = target
         }
@@ -700,10 +729,7 @@ actor SessionStore {
             if let moved { try? FileManager.default.moveItem(at: moved, to: directory) }
             throw error
         }
-        // Best effort: leftovers are outside Sessions, so nothing reads them, and the next deletion retries.
-        for leftover in (try? FileManager.default.contentsOfDirectory(at: graveyard, includingPropertiesForKeys: nil)) ?? [] {
-            try? FileManager.default.removeItem(at: leftover)
-        }
+        reconcilePendingDeletions()
     }
 
     /// Deletes a finished dictation's audio files but keeps its transcript and history entry. The audio is

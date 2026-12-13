@@ -329,7 +329,7 @@ final class WorkspaceModel {
             let localInference = InferenceWorkerClient(modelDirectory: models)
             // Nothing can be installing yet; an interrupted download or removal only wastes space.
             await localInference.removeAbandonedStaging()
-            await localStore.emptyPendingDeletions()
+            await localStore.reconcilePendingDeletions()
             dataDirectory = base
             dictionary = try await localStore.loadDictionary()
             do {

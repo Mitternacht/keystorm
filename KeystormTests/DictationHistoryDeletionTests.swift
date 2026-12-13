@@ -74,6 +74,37 @@ struct DictationHistoryDeletionTests {
         #expect(try await reopened.containsSession(doomed.id) == false)
     }
 
+    @Test("Startup restores an interrupted deletion and clears a committed deletion")
+    func startupReconcilesPendingDeletions() async throws {
+        let fixture = try DeletionFixture()
+        defer { fixture.remove() }
+        let store = try SessionStore(root: fixture.root)
+        let files = FileManager.default
+        var interrupted = fixture.session(text: "Keep this recording.")
+        let segment = try await fixture.addAudio(to: &interrupted, store: store)
+        try await store.save(interrupted)
+
+        let holding = fixture.root.appendingPathComponent(".pending-deletion", isDirectory: true)
+        try files.createDirectory(at: holding, withIntermediateDirectories: false)
+        let staged = holding.appendingPathComponent(interrupted.id.uuidString + "-" + UUID().uuidString)
+        let committed = holding.appendingPathComponent(UUID().uuidString + "-" + UUID().uuidString)
+        let unknown = holding.appendingPathComponent("unrecognized")
+        let original = fixture.sessionFolder(interrupted.id)
+        try files.moveItem(at: original, to: staged)
+        try files.createDirectory(at: committed, withIntermediateDirectories: false)
+        try files.createDirectory(at: unknown, withIntermediateDirectories: false)
+
+        let reopened = try SessionStore(root: fixture.root)
+        await reopened.reconcilePendingDeletions()
+        await reopened.reconcilePendingDeletions()
+
+        #expect(files.fileExists(atPath: original.appendingPathComponent("Audio").appendingPathComponent(segment.fileName).path))
+        #expect(!files.fileExists(atPath: staged.path))
+        #expect(!files.fileExists(atPath: committed.path))
+        #expect(files.fileExists(atPath: unknown.path))
+        #expect(try await reopened.historyPage(limit: 10).entries.map(\.sessionID) == [interrupted.id])
+    }
+
     @Test("Deleting a session that does not exist, or twice, is harmless")
     func deleteIsIdempotent() async throws {
         let fixture = try DeletionFixture()
