@@ -62,6 +62,8 @@ private final class FakeOnboardingSettings: OnboardingSettingsProviding {
     var registrations: [ShortcutAction: ShortcutRegistration] = Dictionary(uniqueKeysWithValues:
         ShortcutAction.allCases.map { ($0, ShortcutRegistration.registered) })
     var pastes = true
+    var onboardingShortcutMode = DictationShortcutMode.tapOrHold
+    var onboardingCopiesWhenNotInserted = true
 
     func onboardingShortcut(for action: ShortcutAction) -> String? { bindings[action] }
     func onboardingShortcutRegistration(for action: ShortcutAction) -> ShortcutRegistration? { registrations[action] }
@@ -382,11 +384,47 @@ struct OnboardingModelTests {
         #expect(model.status(of: .shortcuts) == .complete)
     }
 
+    @Test("Practice instructions follow the current shortcut, gesture and clipboard setting")
+    func practiceInstructionsFollowPreferences() {
+        let model = makeModel()
+        settings.bindings[.toggleDictation] = "⌥Space"
+        settings.onboardingShortcutMode = .pushToTalk
+        #expect(String(localized: model.dictationInstructions) == "Hold ⌥Space while you speak. Release to finish.")
+        settings.onboardingShortcutMode = .toggle
+        #expect(String(localized: model.dictationInstructions) == "Press ⌥Space to start. Press it again to finish.")
+        settings.onboardingShortcutMode = .tapOrHold
+        #expect(String(localized: model.dictationInstructions).contains("Tap ⌥Space"))
+        #expect(String(localized: model.dictationInstructions).contains("hold"))
+        #expect(String(localized: model.practiceInstructions).contains("⌘V"))
+        #expect(!String(localized: model.practiceInstructions).contains("Copy last result"))
+        settings.onboardingCopiesWhenNotInserted = false
+        #expect(String(localized: model.practiceInstructions).contains("Copy last result"))
+        #expect(String(localized: model.practiceInstructions).contains("⌘V"))
+    }
+
+    @Test("An inactive shortcut stays visible in the list but never appears in practice instructions")
+    func inactiveShortcutUsesMenu() {
+        let model = makeModel()
+        settings.bindings[.toggleDictation] = "⌥Space"
+        for status in [ShortcutRegistration?.none, .disabled, .unavailable("In use")] {
+            settings.registrations[.toggleDictation] = status
+            #expect(model.shortcutRows.first?.binding == "⌥Space")
+            #expect(model.status(of: .shortcuts) == .optional)
+            #expect(model.dictationShortcut == nil)
+            let instruction = String(localized: model.dictationInstructions)
+            #expect(instruction.contains("Start dictation"))
+            #expect(instruction.contains("Finish dictation"))
+            #expect(!instruction.contains("⌥Space"))
+        }
+    }
+
     @Test("Every other assigned global shortcut is listed, so none is active unexplained")
     func otherAssignedShortcutsAreListed() throws {
         let model = makeModel()
-        // The shipped defaults also bind developer-brief recording, which starts the microphone.
-        #expect(model.otherShortcutRows.map(\.action) == [.toggleRecording, .recordEdit])
+        // The shipped defaults bind no developer-brief recording shortcut; an existing user may still have one.
+        #expect(model.otherShortcutRows.isEmpty)
+        settings.bindings[.toggleRecording] = "⇧⌘Space"
+        #expect(model.otherShortcutRows.map(\.action) == [.toggleRecording])
         #expect(model.otherShortcutRows.allSatisfy { !OnboardingModel.explainedShortcuts.contains($0.action) })
 
         settings.bindings[.recordEdit] = nil
@@ -469,12 +507,12 @@ struct OnboardingModelTests {
         model.goBack()
         #expect(model.step == .models)
         for _ in OnboardingStep.allCases { model.goForward() }
-        #expect(model.step == .shortcuts)
+        #expect(model.step == .practice)
         #expect(model.isLastStep)
         model.goForward()
-        #expect(model.step == .shortcuts)
+        #expect(model.step == .practice)
         model.goBack()
-        #expect(model.step == .accessibility)
+        #expect(model.step == .shortcuts)
         #expect(model.canGoBack)
         #expect(!model.isLastStep)
     }

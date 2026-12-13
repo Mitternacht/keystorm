@@ -3,9 +3,36 @@ import Foundation
 
 enum InferenceWorkerOperation: String, Codable, Sendable {
     case ping, prepareSpeech, prepareText, speechPreview, speech, extraction, edit, transform, classifyCorrection, memory
+    /// Unloads the text model (about 2.4 GB) and keeps the worker and its speech model (tens of MB) warm.
+    case releaseText
     #if DEBUG
     case debugWait
+    /// Sleeps one second, then succeeds: a short job whose caller can give up while it runs.
+    case debugShortWait
     #endif
+}
+
+/// A cold cleanup and its temporary live-speech decoder divide the existing allowance.
+nonisolated enum InferenceWorkerMemoryShare: String, Codable, Sendable {
+    case whole, warmingText, provisionalSpeech
+
+    static let total: UInt64 = 6 * 1_024 * 1_024 * 1_024
+    static let provisionalBytes: UInt64 = 512 * 1_024 * 1_024
+
+    func ceiling(parent: UInt64) throws -> UInt64 {
+        guard parent > 0, parent < Self.total else { throw Self.insufficientMemory }
+        let available = Self.total - parent
+        switch self {
+        case .whole: return available
+        case .warmingText, .provisionalSpeech:
+            guard available > Self.provisionalBytes else { throw Self.insufficientMemory }
+            return self == .warmingText ? available - Self.provisionalBytes : Self.provisionalBytes
+        }
+    }
+
+    private static var insufficientMemory: KeystormError {
+        .message("Cannot establish sufficient combined app/worker memory headroom.")
+    }
 }
 
 struct InferenceWorkerRequest: Codable, Sendable {
@@ -13,10 +40,13 @@ struct InferenceWorkerRequest: Codable, Sendable {
     var id = UUID()
     var operation: InferenceWorkerOperation
     var parentFootprint: UInt64 = 0
+    var memoryShare: InferenceWorkerMemoryShare?
     var modelID: String?
     var audioDirectory: URL?
-    var previewPCM: Data?
+    var previewPCMByteCount: Int?
     var segments: [AudioSegment] = []
+    /// For a speech window: the segment whose words the caller keeps. Only its neighbours may be trimmed to fit.
+    var coreSegmentID: UUID?
     var transcripts: [TranscriptRevision] = []
     var contexts: [ContextSnapshot] = []
     var configuration: ProcessingConfiguration?
@@ -67,18 +97,18 @@ nonisolated struct LiveSpeechPreviewResult: Codable, Equatable, Sendable {
     }
 }
 
-/// Canonical little-endian Float32 PCM. Codable encodes Data as base64, avoiding
-/// hundreds of thousands of JSON numbers. Both pipe endpoints validate before use.
+/// Canonical little-endian Float32 PCM. Both pipe endpoints validate before use.
 nonisolated enum LiveSpeechPreviewPCM {
     static let sampleRate = 16_000
     static let minimumSamples = 1_600
     static let maximumSamples = 240_000
+    static let maximumBytes = maximumSamples * MemoryLayout<Float>.size
 
     static func encode(_ samples: [Float]) throws -> Data {
         guard (minimumSamples...maximumSamples).contains(samples.count),
               samples.allSatisfy(\.isFinite) else { throw invalidAudio() }
-        var words = samples.map { $0.bitPattern.littleEndian }
-        return words.withUnsafeMutableBytes { Data($0) }
+        // All supported worker processes are little-endian Apple silicon.
+        return samples.withUnsafeBytes { Data($0) }
     }
 
     static func decode(_ data: Data) throws -> [Float] {
@@ -114,7 +144,7 @@ struct InferenceWorkerIdentity: Equatable, Sendable {
     let protocolVersion: Int
 }
 
-/// Newline framing bounds both queued input and decoded replies. Private anonymous
+/// Bounded JSON lines carry metadata and replies. Preview requests append raw PCM. Private anonymous
 /// pipes carry all source material; no socket, listening port, or public endpoint exists.
 enum InferenceWorkerCodec {
     static let prefix = Data("KEYSTORM-RPC/1 ".utf8)
@@ -137,12 +167,31 @@ enum InferenceWorkerCodec {
         }
         return try JSONDecoder().decode(type, from: line.dropFirst(prefix.count))
     }
+
+    static func frameRequest(_ request: InferenceWorkerRequest, previewPCM: Data? = nil) throws -> Data {
+        var request = request
+        request.previewPCMByteCount = previewPCM?.count
+        try validatePreviewLength(request)
+        var framed = try frame(request)
+        if let previewPCM { framed.append(previewPCM) }
+        return framed
+    }
+
+    static func validatePreviewLength(_ request: InferenceWorkerRequest) throws {
+        if request.operation == .speechPreview, let length = request.previewPCMByteCount,
+           (0...LiveSpeechPreviewPCM.maximumBytes).contains(length) { return }
+        if request.operation != .speechPreview, request.previewPCMByteCount == nil { return }
+        throw KeystormError.message("The local worker received an invalid speech preview frame length.")
+    }
 }
 
 /// One reader owns this buffer, whether in the daemon loop or on its dedicated
 /// parent-side background task. A blocked pipe read never occupies the UI actor.
 final class InferenceWorkerFrameReader: @unchecked Sendable {
-    private let file: FileHandle
+    /// An owned duplicate of the pipe's read end. Worker teardown closes the FileHandle while this reader may be
+    /// blocked in `read`; asking a closed FileHandle for its `fileDescriptor` raises an Objective-C exception that
+    /// aborts the app (seen in a full model-test run). The duplicate keeps reading until EOF and closes with us.
+    private let descriptor: Int32
     private var buffer = Data()
     private var scanOffset = 0
     private var readBuffer = [UInt8](repeating: 0, count: 8_192)
@@ -150,7 +199,24 @@ final class InferenceWorkerFrameReader: @unchecked Sendable {
     private(set) var scannedByteCount = 0
     #endif
 
-    init(file: FileHandle) { self.file = file }
+    init(file: FileHandle) { descriptor = dup(file.fileDescriptor) }
+
+    deinit { if descriptor >= 0 { Darwin.close(descriptor) } }
+
+    func nextRequest() throws -> (request: InferenceWorkerRequest, previewPCM: Data?)? {
+        guard let line = try nextLine() else { return nil }
+        let request = try InferenceWorkerCodec.decode(InferenceWorkerRequest.self, from: line)
+        try InferenceWorkerCodec.validatePreviewLength(request)
+        guard let byteCount = request.previewPCMByteCount else { return (request, nil) }
+        while buffer.count < byteCount {
+            guard try readMore(upTo: min(readBuffer.count, byteCount - buffer.count)) else {
+                throw KeystormError.message("The local worker input ended in the middle of preview audio.")
+            }
+        }
+        let pcm = Data(buffer.prefix(byteCount))
+        buffer.removeFirst(byteCount)
+        return (request, pcm)
+    }
 
     func nextLine() throws -> Data? {
         while true {
@@ -180,18 +246,26 @@ final class InferenceWorkerFrameReader: @unchecked Sendable {
             // a pipe. A single POSIX read returns as soon as any frame bytes are available.
             // Retain one scratch buffer, and admit only enough bytes to detect overflow.
             let available = min(readBuffer.count, InferenceWorkerCodec.maximumFrameBytes + 1 - buffer.count)
+            guard try readMore(upTo: available) else {
+                guard buffer.isEmpty else { throw KeystormError.message("The local worker stopped in the middle of a reply.") }
+                return nil
+            }
+        }
+    }
+
+    private func readMore(upTo limit: Int) throws -> Bool {
+        guard descriptor >= 0 else { throw POSIXError(.EBADF) }
+        while true {
             let count = readBuffer.withUnsafeMutableBytes { raw in
-                Darwin.read(file.fileDescriptor, raw.baseAddress, available)
+                Darwin.read(descriptor, raw.baseAddress, limit)
             }
             if count < 0 {
                 if errno == EINTR { continue }
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
-            guard count > 0 else {
-                guard buffer.isEmpty else { throw KeystormError.message("The local worker stopped in the middle of a reply.") }
-                return nil
-            }
+            guard count > 0 else { return false }
             buffer.append(contentsOf: readBuffer.prefix(count))
+            return true
         }
     }
 }

@@ -3,7 +3,7 @@ import Observation
 
 /// The steps of first-run setup, in order.
 enum OnboardingStep: Int, CaseIterable, Identifiable {
-    case models, microphone, accessibility, shortcuts
+    case models, microphone, accessibility, shortcuts, practice
 
     var id: Self { self }
 
@@ -13,6 +13,7 @@ enum OnboardingStep: Int, CaseIterable, Identifiable {
         case .microphone: "Microphone"
         case .accessibility: "Accessibility"
         case .shortcuts: "Shortcuts"
+        case .practice: "Try it"
         }
     }
 
@@ -22,6 +23,7 @@ enum OnboardingStep: Int, CaseIterable, Identifiable {
         case .microphone: "mic"
         case .accessibility: "accessibility"
         case .shortcuts: "command"
+        case .practice: "text.cursor"
         }
     }
 }
@@ -120,8 +122,8 @@ enum OnboardingRequirement: CaseIterable, Identifiable {
         case .speechModel: "Install the speech model"
         case .microphone: "Allow microphone access"
         case .textModel: "Install the text model for Clean, Email and Translate"
-        case .accessibility: "Turn on Accessibility to insert or paste results; until then, results are Copy-only"
-        case .dictationShortcut: "Assign a dictation shortcut, or start dictation from the menu bar icon"
+        case .accessibility: "Allow Accessibility to put text in other apps"
+        case .dictationShortcut: "Set a dictation shortcut or use the Keystorm menu"
         }
     }
 }
@@ -150,6 +152,16 @@ protocol OnboardingModelInstalling: AnyObject {
     func onboardingInstallProgress(_ id: String) -> Double?
     /// Installs and returns nil on success, or the reason the model is still not installed.
     func onboardingInstall(_ descriptor: ModelDescriptor) async -> String?
+    /// Why the workspace could not read which models are installed, or nil while it is still reading or has read them.
+    /// Without this, a failed startup would leave setup on "Checking" for good.
+    var onboardingModelsCheckFailure: String? { get }
+    /// Reads the installed models again after a failed check.
+    func onboardingRetryModelsCheck() async
+}
+
+extension OnboardingModelInstalling {
+    var onboardingModelsCheckFailure: String? { nil }
+    func onboardingRetryModelsCheck() async {}
 }
 
 /// Permission status and requests. Only explicit button actions call the request methods.
@@ -167,7 +179,9 @@ protocol OnboardingPermissionProviding: AnyObject {
 protocol OnboardingSettingsProviding: AnyObject {
     func onboardingShortcut(for action: ShortcutAction) -> String?
     func onboardingShortcutRegistration(for action: ShortcutAction) -> ShortcutRegistration?
+    var onboardingShortcutMode: DictationShortcutMode { get }
     var onboardingPastesIntoOtherApps: Bool { get }
+    var onboardingCopiesWhenNotInserted: Bool { get }
 }
 
 /// First-run setup state. Model, permission and shortcut status come from injected providers,
@@ -181,6 +195,8 @@ final class OnboardingModel {
     static let explainedShortcuts: [ShortcutAction] = [.toggleDictation, .pauseResumeDictation, .showWorkspace]
 
     var step: OnboardingStep = .models
+    /// The practice field accepts typed or pasted text. Its contents are never stored.
+    var practiceText = ""
     private(set) var microphone: OnboardingMicrophoneStatus = .notDetermined
     private(set) var accessibilityTrusted = false
     private(set) var isRequestingMicrophone = false
@@ -256,6 +272,7 @@ final class OnboardingModel {
     func status(of step: OnboardingStep) -> OnboardingStepStatus {
         switch step {
         case .models:
+            if modelCheckFailure != nil { return .actionNeeded }
             let speech = state(of: .speech), text = state(of: .text)
             if speech == .checking || text == .checking { return .checking }
             if isInstalling(speech) || isInstalling(text) { return .inProgress }
@@ -266,7 +283,9 @@ final class OnboardingModel {
         case .accessibility:
             return accessibilityTrusted ? .complete : .optional
         case .shortcuts:
-            return isSatisfied(.dictationShortcut) && shortcutProblem(for: .toggleDictation) == nil ? .complete : .optional
+            return dictationShortcut == nil ? .optional : .complete
+        case .practice:
+            return practiceText.contains(where: { !$0.isWhitespace }) ? .complete : .optional
         }
     }
 
@@ -276,9 +295,30 @@ final class OnboardingModel {
 
     var isReadyToDictate: Bool { !missingRequirements.contains(where: \.isRequired) }
 
+    /// What stands between the person and Done: the microphone, the speech model and Accessibility, so that
+    /// dictation both works and lands in the field they started in. Skip Setup stays available on a first run.
+    var finishBlockers: [OnboardingRequirement] {
+        missingRequirements.filter { $0.isRequired || $0 == .accessibility }
+    }
+
+    /// Done is offered only when `finishBlockers` is empty. `finish()` itself never refuses, so a test or a
+    /// scripted run can still record completion.
+    var canFinish: Bool { finishBlockers.isEmpty }
+
     // MARK: Models
 
     var canInstallModels: Bool { models.onboardingCanInstall }
+
+    /// Set while the workspace failed to read its models; shown with a Check Again button.
+    var modelCheckFailure: String? {
+        guard !models.onboardingModelsChecked else { return nil }
+        return models.onboardingModelsCheckFailure
+    }
+
+    func retryModelsCheck() async {
+        guard modelCheckFailure != nil else { return }
+        await models.onboardingRetryModelsCheck()
+    }
 
     func state(of kind: OnboardingModelKind) -> ModelInstallState {
         let id = kind.descriptor.id
@@ -360,7 +400,22 @@ final class OnboardingModel {
         }
     }
 
-    var dictationShortcut: String? { settings.onboardingShortcut(for: .toggleDictation) }
+    var dictationShortcut: String? {
+        guard settings.onboardingShortcutRegistration(for: .toggleDictation) == .registered else { return nil }
+        return settings.onboardingShortcut(for: .toggleDictation)
+    }
+
+    var dictationInstructions: LocalizedStringResource {
+        settings.onboardingShortcutMode.instructions(for: dictationShortcut)
+    }
+
+    // Keystorm excludes its own windows from automatic insertion, even with Accessibility access.
+    var practiceInstructions: LocalizedStringResource {
+        if settings.onboardingCopiesWhenNotInserted {
+            return "Say a sentence. When Keystorm copies it, press ⌘V in the box below."
+        }
+        return "Say a sentence. When you finish, choose Copy last result from the Keystorm menu, then press ⌘V in the box below."
+    }
 
     // MARK: Private
 
@@ -387,7 +442,7 @@ final class OnboardingModel {
         case .microphone: microphone == .authorized
         case .textModel: state(of: .text) == .installed
         case .accessibility: accessibilityTrusted
-        case .dictationShortcut: settings.onboardingShortcut(for: .toggleDictation) != nil
+        case .dictationShortcut: dictationShortcut != nil
         }
     }
 }

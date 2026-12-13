@@ -16,6 +16,16 @@ extension WorkspaceModel: OnboardingModelInstalling {
         onboardingModelsChecked && !isBusy && !isRecording && !isCaptureTransitioning
     }
 
+    /// Startup finished (`isBusy` is clear again) without a store, and said why: reading the saved state failed.
+    /// Before startup begins nothing has failed yet, so setup keeps showing Checking.
+    var onboardingModelsCheckFailure: String? {
+        _ = isBusy
+        guard store == nil, !isBusy else { return nil }
+        return error
+    }
+
+    func onboardingRetryModelsCheck() async { await initialize() }
+
     func onboardingIsInstalled(_ id: String) -> Bool { installedModelIDs.contains(id) }
 
     func onboardingInstallProgress(_ id: String) -> Double? { installProgress[id] }
@@ -37,10 +47,15 @@ extension AppInteractionController: OnboardingSettingsProviding {
         shortcuts.registration[action]
     }
 
-    /// Before dictation is configured, read the same stored preference without writing it.
-    var onboardingPastesIntoOtherApps: Bool {
-        dictation?.preferences.pasteIntoOtherApps ?? DictationPreferences(defaults: .standard).pasteIntoOtherApps
+    var onboardingShortcutMode: DictationShortcutMode { shortcuts.dictationShortcutMode }
+
+    /// Before dictation is configured, read the stored preferences without writing them.
+    private var onboardingPreferences: DictationPreferences {
+        dictation?.preferences ?? DictationPreferences(defaults: .standard)
     }
+
+    var onboardingPastesIntoOtherApps: Bool { onboardingPreferences.pasteIntoOtherApps }
+    var onboardingCopiesWhenNotInserted: Bool { onboardingPreferences.copyWhenNotInserted }
 }
 
 /// Reads permission status with the standard APIs. Requests run only from explicit setup buttons.

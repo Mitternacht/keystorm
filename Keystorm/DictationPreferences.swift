@@ -22,9 +22,9 @@ enum DictationQuickMode: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         // Verbatim delivers the speech model's text unchanged; that model can write spoken numbers as
         // digits (observed 2026-10-20: spoken "fünf" came out as "5"), and nothing in Keystorm undoes it.
-        case .verbatim: "Finish with the words you spoke. The speech model can write spoken numbers as digits, so “fünf” becomes “5”."
-        case .clean: "Clean up punctuation and fillers on this Mac when you finish. Your original is always saved."
-        case .email: "Clean up and split into email paragraphs on this Mac when you finish. Nothing is added or translated, and your original is always saved."
+        case .verbatim: "Keep the original transcript. The speech model can write spoken numbers as digits. For example, “fünf” becomes “5”."
+        case .clean: "Keystorm fixes punctuation and removes filler words when you finish. You can find the original in Versions."
+        case .email: "Keystorm tidies the text and adds paragraph breaks without adding or translating words. The original stays in Versions."
         }
     }
 
@@ -49,6 +49,15 @@ enum DictationQuickMode: String, Codable, CaseIterable, Identifiable, Sendable {
 /// A recording snapshots this preference at Start. Tests can omit a defaults store.
 @MainActor @Observable
 final class DictationPreferences {
+    private static let bubbleCenterKey = "dictation.bubbleCenter.v1"
+
+    /// Only a user-moved bubble has a saved location, in global screen coordinates.
+    @ObservationIgnored var bubbleCenter: CGPoint? {
+        didSet {
+            defaults?.set(bubbleCenter.map { [Double($0.x), Double($0.y)] }, forKey: Self.bubbleCenterKey)
+        }
+    }
+
     static let modeKey = "dictation.quickMode.v1"
     static let contextModeKey = "dictation.contextMode.v1"
     static let contextProfileKey = "dictation.contextProfile.v1"
@@ -67,6 +76,26 @@ final class DictationPreferences {
     /// Validated paste fallback outside qualified adapters. Snapshotted at Start; on when never set.
     var pasteIntoOtherApps: Bool {
         didSet { defaults?.set(pasteIntoOtherApps, forKey: Self.pasteIntoOtherAppsKey) }
+    }
+
+    static let copyWhenNotInsertedKey = "dictation.copyWhenNotInserted.v1"
+    /// Puts a finished result on the clipboard when Finish neither inserted nor pasted it. Read at Finish; on when never set.
+    var copyWhenNotInserted: Bool {
+        didSet { defaults?.set(copyWhenNotInserted, forKey: Self.copyWhenNotInsertedKey) }
+    }
+
+    static let spokenFormattingCommandsKey = "dictation.spokenFormattingCommands.v1"
+    /// Turns spoken punctuation and line-break commands ("comma", "new line", "Komma", "Absatz") into symbols with
+    /// `DictationSpokenFormatting`, instantly and without a text model, in every mode. On when never set.
+    var spokenFormattingCommands: Bool {
+        didSet { defaults?.set(spokenFormattingCommands, forKey: Self.spokenFormattingCommandsKey) }
+    }
+
+    /// How long the inference worker keeps its models loaded after the last job. The worker reads
+    /// this key itself (`ModelResidencyPolicy.storageKey`), so a change applies without a restart.
+    /// 15 minutes when never set.
+    var keepModelLoaded: ModelResidencyPolicy {
+        didSet { keepModelLoaded.store(in: defaults) }
     }
 
     var mode: DictationQuickMode {
@@ -101,8 +130,13 @@ final class DictationPreferences {
 
     init(defaults: UserDefaults? = nil) {
         self.defaults = defaults
+        if let point = defaults?.array(forKey: Self.bubbleCenterKey) as? [Double],
+           point.count == 2, point.allSatisfy(\.isFinite) {
+            bubbleCenter = CGPoint(x: point[0], y: point[1])
+        }
         let storedMode = defaults?.string(forKey: Self.modeKey)
         self.mode = storedMode.flatMap(DictationQuickMode.init(rawValue:)) ?? .verbatim
+        self.keepModelLoaded = ModelResidencyPolicy.stored(in: defaults)
         self.contextMode = defaults?.string(forKey: Self.contextModeKey)
             .flatMap(DictationContextMode.init(rawValue:)) ?? .off
         self.contextProfile = defaults?.string(forKey: Self.contextProfileKey)
@@ -111,6 +145,16 @@ final class DictationPreferences {
             self.pasteIntoOtherApps = defaults.bool(forKey: Self.pasteIntoOtherAppsKey)
         } else {
             self.pasteIntoOtherApps = true
+        }
+        if let defaults, defaults.object(forKey: Self.copyWhenNotInsertedKey) != nil {
+            self.copyWhenNotInserted = defaults.bool(forKey: Self.copyWhenNotInsertedKey)
+        } else {
+            self.copyWhenNotInserted = true
+        }
+        if let defaults, defaults.object(forKey: Self.spokenFormattingCommandsKey) != nil {
+            self.spokenFormattingCommands = defaults.bool(forKey: Self.spokenFormattingCommandsKey)
+        } else {
+            self.spokenFormattingCommands = true
         }
         let applications = DictationExclusionStorage.decode(DictationBlockedApplication.self,
             from: defaults?.data(forKey: Self.blockedApplicationsKey))

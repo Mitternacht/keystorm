@@ -151,6 +151,47 @@ struct SpeechRepairValidationTests {
         #expect(result == [word("valid", 0, duration)])
     }
 
+    @Test("An unknown unit stays marked for review through deterministic and model cleanup")
+    func unresolvedUnitSurvivesClean() throws {
+        let saved = SpeechGapRecovery.markingUnknownTokens(in: "Uh, keep 17<unk>, not 70<unk>.")
+        #expect(saved == "Uh, keep 17 [unclear], not 70 [unclear].")
+        let input = DictationFillerCleanup.apply(to: saved)
+        #expect(input == "Keep 17 [unclear], not 70 [unclear].")
+        try DictationTransformPolicy.validateText(input, source: input, mode: .clean)
+        #expect(throws: DictationTransformError.changedContent) {
+            try DictationTransformPolicy.validateText("Keep 17 meters, not 70 meters.", source: input, mode: .clean)
+        }
+    }
+
+    @Test("A low-confidence token alone cannot trigger an alternate-language rewrite")
+    func weakConfidenceNeedsIndependentPauses() {
+        let words = [word("start", 0.1, 0.3), word("middle", 0.56, 1.1), word("end", 1.4, 1.7)]
+        let continuous = [Float](repeating: 0.2, count: 32_000)
+        #expect(SpeechGapRecovery.suspectSpans(samples: continuous, words: words, unknownEnds: [], weakTimes: [0.8]).isEmpty)
+        var separated = continuous
+        for index in 5_760..<9_920 { separated[index] = 0 }
+        for index in 18_560..<22_400 { separated[index] = 0 }
+        let spans = SpeechGapRecovery.suspectSpans(samples: separated, words: words, unknownEnds: [], weakTimes: [0.8])
+        #expect(spans.map(\.wordIndices) == [1..<2])
+        #expect(spans.first?.crops.count == 2)
+        #expect(SpeechGapRecovery.suspectSpans(samples: separated, words: words, unknownEnds: [], weakTimes: []).isEmpty)
+    }
+
+    @Test("Local repair requires lexical agreement and keeps numeric anchors and polarity")
+    func repairNeedsAgreement() {
+        let amount = [word("12<unk>,", 1, 1.8)]
+        let first = [word("12", 1, 1.2), word("Zoll.", 1.2, 1.7)]
+        let second = [word("12", 1.02, 1.25), word("Zoll", 1.25, 1.65)]
+        #expect(SpeechGapRecovery.agreedRepair(original: amount, first: first, second: second)?.map(\.word) == ["12", "Zoll,"])
+        #expect(SpeechGapRecovery.agreedRepair(original: amount, first: first, second: [word("12", 1, 1.2), word("Grad", 1.2, 1.7)]) == nil)
+        #expect(SpeechGapRecovery.agreedRepair(original: [word("13<unk>,", 1, 1.8)], first: first, second: second) == nil)
+        #expect(SpeechGapRecovery.agreedRepair(original: [word("nicht", 0.8, 1)] + amount, first: first, second: second) == nil)
+        #expect(SpeechGapRecovery.agreedRepair(original: amount, first: amount, second: amount) == nil)
+        let clock = [word("Um", 1, 1.15), word("18", 1.16, 1.4), word("Uhr", 1.45, 1.7)]
+        let withName = [word("Anna", 1, 1.15), word("eighteen", 1.16, 1.7)]
+        #expect(SpeechGapRecovery.agreedRepair(original: withName, first: clock, second: clock, reliableWords: ["Anna"]) == nil)
+    }
+
     private func word(_ text: String, _ start: Double, _ end: Double) -> TimedSpeechWord {
         TimedSpeechWord(word: text, startTime: start, endTime: end)
     }

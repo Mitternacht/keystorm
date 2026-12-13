@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import Keystorm
@@ -49,7 +50,7 @@ struct DictationCoordinatorTests {
         rig.coordinator.finish()
         await rig.coordinator.waitUntilSettled()
         #expect(rig.adapter.writeCount == 0)
-        #expect(rig.coordinator.resultText.isEmpty)
+        // The take is paused with no saved audio behind it, so Finish cannot complete and nothing is inserted.
         #expect(rig.coordinator.state == .paused)
         interactions.stop()
         await model.stopForTermination()
@@ -75,6 +76,7 @@ struct DictationCoordinatorTests {
         rig.backend.release(.complete)
         await rig.coordinator.waitUntilSettled()
         #expect(rig.coordinator.state == .paused)
+        #expect(!rig.coordinator.recordingHUDDismissed)
         #expect(rig.coordinator.message.contains("Device lost"))
         #expect(rig.adapter.writeCount == 0)
     }
@@ -86,7 +88,7 @@ struct DictationCoordinatorTests {
         rig.coordinator.toggle()
         await rig.backend.waitFor(.begin)
         #expect(rig.coordinator.state == .starting)
-        rig.coordinator.toggle()
+        // A toggle here is remembered as Finish; see pressDuringStartFinishesOnceRecording.
         rig.coordinator.finish()
         rig.coordinator.pauseResume()
         #expect(rig.backend.count(.begin) == 1)
@@ -177,7 +179,9 @@ struct DictationCoordinatorTests {
         await rig.coordinator.waitUntilSettled()
         #expect(rig.coordinator.state == .ready)
         #expect(rig.coordinator.resultText == rig.backend.completedRevision.text)
-        #expect(rig.coordinator.message == CoordinatorFailure.persistence.localizedDescription)
+        #expect(rig.coordinator.message == CoordinatorFailure.persistence.localizedDescription +
+            " Copied. Press ⌘V to paste.")
+        #expect(rig.pasteboard.string(forType: .string) == rig.backend.completedRevision.text)
         #expect(rig.adapter.writeCount == 0)
         rig.coordinator.finish()
         await rig.coordinator.waitUntilSettled()
@@ -381,6 +385,7 @@ struct DictationCoordinatorTests {
         #expect(log.spoken == ["Starting", "Recording", "Transcribing", "Inserted into TextEdit."])
         rig.adapter.protected = true
         rig.coordinator.toggle()
+        await rig.coordinator.waitUntilSettled()
         rig.coordinator.toggle()
         await rig.coordinator.waitUntilSettled()
         let reason = DictationCaptureFailure.secureField.message
@@ -393,6 +398,341 @@ struct DictationCoordinatorTests {
         #expect(rig.coordinator.resultText == rig.backend.completedRevision.text)
         #expect(rig.backend.count(.begin) == 1)
         #expect(rig.adapter.writeCount == 1)
+    }
+
+    @Test("Cancelling during Accessibility inspection drops pre-roll and preserves the previous result")
+    func cancelWhileCheckingDestination() async {
+        let rig = CoordinatorRig()
+        rig.coordinator.toggle()
+        await rig.coordinator.waitUntilSettled()
+        rig.coordinator.finish()
+        await rig.coordinator.waitUntilSettled()
+        let previous = rig.coordinator.handle
+        let (entered, signalEntered) = AsyncStream<Void>.makeStream()
+        let (resume, signalResume) = AsyncStream<Void>.makeStream()
+        rig.adapter.beforeStartInspection = {
+            signalEntered.yield(())
+            for await _ in resume { break }
+        }
+        rig.coordinator.toggle()
+        var inspection = entered.makeAsyncIterator()
+        _ = await inspection.next()
+        #expect(rig.coordinator.state == .starting)
+        #expect(rig.backend.prerollArmed)
+        #expect(rig.backend.count(.begin) == 1)
+        #expect(!rig.coordinator.wantsRecordingHUD)
+
+        rig.coordinator.cancel()
+        #expect(!rig.backend.prerollArmed)
+        signalResume.finish()
+        await rig.coordinator.waitUntilSettled()
+        #expect(rig.coordinator.state == .ready)
+        #expect(rig.coordinator.handle == previous)
+        #expect(rig.coordinator.resultText == rig.backend.completedRevision.text)
+        #expect(rig.backend.count(.begin) == 1)
+        #expect(!rig.backend.saved.contains(where: { $0.state == .cancelled }))
+    }
+
+    @Test("A second press while Start is still opening the microphone finishes the recording without a third press")
+    func pressDuringStartFinishesOnceRecording() async {
+        let rig = CoordinatorRig()
+        rig.backend.suspended = [.begin]
+        rig.coordinator.toggle()
+        await rig.backend.waitFor(.begin)
+        #expect(rig.coordinator.state == .starting)
+        rig.coordinator.toggle()
+        #expect(rig.coordinator.state == .starting)
+        #expect(rig.backend.count(.complete) == 0)
+        #expect(rig.coordinator.recordingHUDDismissed)
+        rig.backend.release(.begin)
+        await rig.coordinator.waitUntilSettled()
+        #expect(rig.coordinator.state == .ready)
+        #expect(rig.backend.count(.begin) == 1)
+        #expect(rig.backend.count(.complete) == 1)
+        #expect(rig.coordinator.resultText == rig.backend.completedRevision.text)
+        #expect(rig.adapter.writeCount == 1)
+    }
+
+    @Test("A press remembered during Start is dropped when that Start is cancelled")
+    func cancelledStartDropsRememberedPress() async {
+        let rig = CoordinatorRig()
+        rig.backend.suspended = [.begin]
+        rig.coordinator.toggle()
+        await rig.backend.waitFor(.begin)
+        rig.coordinator.toggle()
+        rig.coordinator.cancel()
+        rig.backend.release(.begin)
+        await rig.coordinator.waitUntilSettled()
+        #expect(rig.backend.count(.complete) == 0)
+        #expect(!rig.coordinator.hasActiveRecording)
+        rig.coordinator.toggle()
+        await rig.coordinator.waitUntilSettled()
+        #expect(rig.coordinator.state == .recording)
+        #expect(rig.backend.count(.complete) == 0)
+        #expect(rig.adapter.writeCount == 0)
+    }
+
+    @Test("The bubble follows the captured app, pause, newly blocked apps and the copy setting")
+    func bubbleShowsOnlyTheCurrentRecordingDestination() async throws {
+        let rig = CoordinatorRig()
+        let flow = rig.coordinator
+        #expect(flow.recordingDestination == nil)
+        flow.toggle()
+        await flow.waitUntilSettled()
+        let app = try #require(flow.recordingDestination)
+        #expect(String(localized: app) == "Dictating to TextEdit")
+        flow.pauseResume()
+        await flow.waitUntilSettled()
+        #expect(flow.state == .paused)
+        #expect(flow.recordingDestination == nil)
+        flow.pauseResume()
+        await flow.waitUntilSettled()
+        #expect(flow.recordingDestination == app)
+        flow.preferences.blockApplication(bundleIdentifier: "com.apple.TextEdit", name: "TextEdit")
+        let clipboard = try #require(flow.recordingDestination)
+        #expect(String(localized: clipboard) == "Copies to clipboard")
+        flow.preferences.copyWhenNotInserted = false
+        let editor = try #require(flow.recordingDestination)
+        #expect(String(localized: editor) == "Saves in Keystorm")
+        flow.finish()
+        await flow.waitUntilSettled()
+        #expect(flow.recordingDestination == nil)
+        #expect(rig.adapter.writeCount == 0)
+        #expect(rig.pasteboard.string(forType: .string) == CoordinatorRig.clipboardSentinel)
+    }
+
+    @Test("A destination refused at Start gets the finished text on the clipboard with a Copied receipt")
+    func refusedDestinationCopiesResultOnFinish() async throws {
+        let rig = CoordinatorRig()
+        rig.adapter.isTrusted = false
+        rig.coordinator.toggle()
+        await rig.coordinator.waitUntilSettled()
+        #expect(rig.coordinator.destinationLabel == "Copy after recording")
+        let destination = try #require(rig.coordinator.recordingDestination)
+        #expect(String(localized: destination) == "Copies to clipboard")
+        rig.coordinator.finish()
+        await rig.coordinator.waitUntilSettled()
+        #expect(rig.coordinator.state == .ready)
+        #expect(rig.adapter.writeCount == 0)
+        #expect(rig.pasteboard.string(forType: .string) == rig.backend.completedRevision.text)
+        let receipt = try #require(rig.backend.metadata?.delivery)
+        #expect(receipt.state == .copied)
+        #expect(receipt.textRevisionID == rig.backend.completedRevision.id)
+        #expect(rig.coordinator.message == "Copied. Press ⌘V to paste.")
+        #expect(!rig.coordinator.deliveredOnFinish)
+    }
+
+    @Test("With Copy when not inserted off, the finished text stays in Keystorm and the clipboard is untouched")
+    func copyWhenNotInsertedOffKeepsClipboard() async {
+        let rig = CoordinatorRig()
+        rig.coordinator.preferences.copyWhenNotInserted = false
+        rig.adapter.isTrusted = false
+        rig.coordinator.toggle()
+        await rig.coordinator.waitUntilSettled()
+        rig.coordinator.finish()
+        await rig.coordinator.waitUntilSettled()
+        #expect(rig.coordinator.state == .ready)
+        #expect(rig.coordinator.resultText == rig.backend.completedRevision.text)
+        #expect(rig.pasteboard.string(forType: .string) == CoordinatorRig.clipboardSentinel)
+        #expect(rig.backend.saved.allSatisfy { $0.delivery == nil })
+        #expect(rig.coordinator.message == "Your transcript is saved. You can edit or copy it here.")
+    }
+
+    @Test("Cancelling Finish never copies, even when transcription completes")
+    func cancelledFinishNeverCopies() async {
+        let rig = CoordinatorRig()
+        rig.adapter.isTrusted = false
+        rig.backend.suspended = [.complete]
+        rig.coordinator.toggle()
+        await rig.coordinator.waitUntilSettled()
+        rig.coordinator.finish()
+        await rig.backend.waitFor(.complete)
+        rig.coordinator.cancel()
+        rig.backend.release(.complete)
+        await rig.coordinator.waitUntilSettled()
+        #expect(!rig.coordinator.hasActiveRecording)
+        #expect(rig.pasteboard.string(forType: .string) == CoordinatorRig.clipboardSentinel)
+        #expect(rig.backend.saved.allSatisfy { $0.delivery?.state != .copied })
+        #expect(rig.coordinator.message.hasPrefix("Cancelled."))
+    }
+
+    @Test("A confirmed insertion never copies the result")
+    func confirmedDeliveryNeverCopies() async {
+        let rig = CoordinatorRig()
+        rig.coordinator.toggle()
+        await rig.coordinator.waitUntilSettled()
+        rig.coordinator.finish()
+        await rig.coordinator.waitUntilSettled()
+        #expect(rig.coordinator.state == .ready)
+        #expect(rig.adapter.writeCount == 1)
+        #expect(rig.coordinator.deliveredOnFinish)
+        #expect(rig.pasteboard.string(forType: .string) == CoordinatorRig.clipboardSentinel)
+        #expect(rig.backend.saved.compactMap(\.delivery?.state) == [.pending, .inserted])
+        #expect(rig.coordinator.message == "Inserted into TextEdit.")
+    }
+
+    @Test("Finish reports transcribing, then inserting, for the HUD title")
+    func processingPhaseFollowsFinish() async {
+        let rig = CoordinatorRig()
+        rig.backend.suspended = [.complete]
+        rig.coordinator.toggle()
+        await rig.coordinator.waitUntilSettled()
+        var phaseAtWrite: DictationProcessingPhase?
+        rig.adapter.onWrite = { [weak coordinator = rig.coordinator] in phaseAtWrite = coordinator?.processingPhase }
+        rig.coordinator.finish()
+        await rig.backend.waitFor(.complete)
+        #expect(rig.coordinator.processingPhase == .transcribing)
+        rig.backend.release(.complete)
+        await rig.coordinator.waitUntilSettled()
+        #expect(phaseAtWrite == .inserting)
+        #expect(rig.coordinator.state == .ready)
+    }
+
+    @Test("Dismiss keeps the HUD hidden for this take until the next Start")
+    func dismissedHUDStaysHiddenUntilNextStart() async {
+        let rig = CoordinatorRig()
+        rig.adapter.isTrusted = false
+        rig.coordinator.toggle()
+        await rig.coordinator.waitUntilSettled()
+        rig.coordinator.finish()
+        await rig.coordinator.waitUntilSettled()
+        #expect(rig.coordinator.wantsRecordingHUD)
+        rig.coordinator.dismissRecordingHUD()
+        #expect(rig.coordinator.recordingHUDDismissed)
+        rig.coordinator.copyResult()
+        await rig.coordinator.waitUntilSettled()
+        #expect(rig.coordinator.recordingHUDDismissed)
+        rig.coordinator.toggle()
+        #expect(!rig.coordinator.recordingHUDDismissed)
+        await rig.coordinator.waitUntilSettled()
+        #expect(rig.coordinator.state == .recording)
+        #expect(rig.coordinator.wantsRecordingHUD)
+    }
+
+    @Test("Finish immediately dismisses the bubble while transcription and delivery continue",
+          arguments: [true, false])
+    func finishDismissesHUD(canInsert: Bool) async {
+        let rig = CoordinatorRig()
+        rig.adapter.isTrusted = canInsert
+        rig.backend.suspended = [.complete]
+        rig.coordinator.toggle()
+        await rig.coordinator.waitUntilSettled()
+        rig.coordinator.finish()
+        await rig.backend.waitFor(.complete)
+        #expect(rig.coordinator.recordingHUDDismissed)
+        rig.backend.release(.complete)
+        await rig.coordinator.waitUntilSettled()
+        #expect(rig.coordinator.state == .ready)
+        #expect(rig.coordinator.recordingHUDDismissed)
+        #expect(rig.adapter.writeCount == (canInsert ? 1 : 0))
+    }
+
+    @Test("Moving the dictation bubble survives live meter ticks, transcript updates and redisplay")
+    func bubbleRemembersUserMove() async throws {
+        let rig = CoordinatorRig()
+        let meter = InputLevelMeter()
+        let controller = DictationHUDController(coordinator: rig.coordinator, levelMeter: meter)
+        defer { controller.hide() }
+        rig.coordinator.toggle()
+        await rig.coordinator.waitUntilSettled()
+        let text = "Please send Anna the revised wording before Friday. She wants to keep the first paragraph and move the example up."
+        controller.update(preview: text)
+        let panel = try #require(controller.panel)
+        let visible = try #require(panel.screen).visibleFrame
+        #expect(rig.coordinator.preferences.bubbleCenter == nil)
+        #expect(!panel.canBecomeKey && !panel.canBecomeMain)
+        #expect(panel.isMovableByWindowBackground)
+        let movedOrigin = NSPoint(x: visible.midX - panel.frame.width / 2,
+                                  y: visible.midY - panel.frame.height / 2)
+        panel.setFrameOrigin(movedOrigin)
+        let moved = panel.frame
+        for amplitude: Float in [0.039, 0.32] {
+            for _ in 0..<2 {
+                meter.publish(rms: amplitude, peak: amplitude * 1.4)
+                try await Task.sleep(for: .milliseconds(33))
+            }
+            #expect(panel.frame == moved)
+        }
+        controller.hide()
+        let center = NSPoint(x: moved.midX, y: moved.midY)
+        #expect(rig.coordinator.preferences.bubbleCenter == center)
+        controller.update(preview: text)
+        #expect(panel.frame == moved)
+        controller.update(preview: text + " Thank you.")
+        #expect(panel.frame == moved)
+        rig.coordinator.cancel()
+        await rig.coordinator.waitUntilSettled()
+    }
+
+    @Test("An explicitly placed dictation bubble survives a relaunch and stays inside the usable screen")
+    func bubblePositionPreferences() throws {
+        let suiteName = "KeystormTests.Bubble.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let preferences = DictationPreferences(defaults: defaults)
+        #expect(preferences.bubbleCenter == nil)
+        let center = NSPoint(x: -38, y: 845)
+        preferences.bubbleCenter = center
+        #expect(DictationPreferences(defaults: defaults).bubbleCenter == center)
+        let visible = NSRect(x: -1200, y: 26, width: 1200, height: 820)
+        let frame = DictationBubbleLayout.frame(size: DictationBubbleLayout.panelSize, visible: visible,
+                                                center: center, isCue: false)
+        #expect(visible.contains(frame))
+        #expect(frame.maxX == visible.maxX && frame.maxY == visible.maxY)
+        let cue = DictationBubbleLayout.frame(size: NSSize(width: 44, height: 44), visible: visible,
+            center: NSPoint(x: frame.midX, y: frame.midY), isCue: true)
+        #expect(cue.midX == frame.midX && cue.midY == frame.midY)
+        preferences.bubbleCenter = nil
+        #expect(DictationPreferences(defaults: defaults).bubbleCenter == nil)
+    }
+
+    @Test("The floating panel follows the newest line as a dictation grows")
+    func panelFollowsNewWords() async throws {
+        let rig = CoordinatorRig()
+        rig.coordinator.toggle()
+        await rig.coordinator.waitUntilSettled()
+        let controller = DictationHUDController(coordinator: rig.coordinator)
+        defer { controller.hide() }
+        let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
+        controller.update(preview: "Here is the first line.")
+        let panel = try #require(NSApp.windows.first { $0 is DictationHUDPanel && !existing.contains(ObjectIdentifier($0)) })
+        let host = try #require(panel.contentView)
+        func scrollView(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            return view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        controller.update(preview: "Monday\nTuesday\nWednesday\nThursday\nFriday\nSaturday\nSend the draft on Sunday.")
+        func showsLatestLine() -> Bool {
+            guard let scroll = scrollView(in: host), let document = scroll.documentView else { return false }
+            let visible = scroll.documentVisibleRect
+            guard document.bounds.height > visible.height + 5 else { return false }
+            return document.isFlipped ? visible.maxY >= document.bounds.maxY - 2 : visible.minY <= document.bounds.minY + 2
+        }
+        for _ in 0..<50 where !showsLatestLine() { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(showsLatestLine())
+        if let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            if let png = bitmap.representation(using: .png, properties: [:]) {
+                Attachment.record(png, named: "dictation-panel.png")
+            }
+        }
+        rig.coordinator.cancel()
+        await rig.coordinator.waitUntilSettled()
+    }
+
+    @Test("A refused start dismisses its notice without opening another recording")
+    func refusedStartHidesHUD() async throws {
+        let rig = CoordinatorRig()
+        rig.coordinator.recordingHUDAutoHideDelay = .milliseconds(5)
+        rig.adapter.protected = true
+        rig.coordinator.toggle()
+        await rig.coordinator.waitUntilSettled()
+        for _ in 0..<100 where !rig.coordinator.recordingHUDDismissed {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(rig.coordinator.recordingHUDDismissed)
+        #expect(rig.backend.count(.begin) == 0)
     }
 
     @Test("Every status assignment advances the message revision, even when its text repeats")
@@ -628,6 +968,67 @@ struct DictationCoordinatorTests {
         #expect(revision.sourceTranscriptIDs == fixture.session.transcripts.map(\.id))
     }
 
+    @Test("Clean keeps repeated words across a clip or pause while removing a stutter inside one clip")
+    func cleanPreservesRepetitionsAcrossCaptureBoundaries() throws {
+        var fixture = makeCompleteRecording()
+        fixture.session.dictation = DictationSession(recordings: [DictationRecordingMetadata(id: fixture.takeID, captureMode: .clean)])
+        let parts = ["The the answer is I", "I think we should", "we should go."]
+        for index in parts.indices {
+            fixture.session.transcripts[index].rawText = parts[index]
+            fixture.session.transcripts[index].text = parts[index]
+        }
+        let source = try WorkspaceModel.completeDictationText(in: fixture.session, takeID: fixture.takeID)
+        #expect(source.text == "The answer is I I think we should we should go.")
+        for candidate in ["The answer is I think we should we should go.", "The answer is I I think we should go."] {
+            #expect(throws: DictationTransformError.changedContent) {
+                try WorkspaceModel.validateBoundaryRepetitions(in: fixture.session, source: source, output: candidate)
+            }
+        }
+        try WorkspaceModel.validateBoundaryRepetitions(in: fixture.session, source: source,
+            output: "The answer is I, I think we should, we should go.")
+    }
+
+    @Test("A native pause preserves repeated words and phrases inside a single saved transcript")
+    func cleanPreservesMeasuredPauses() throws {
+        var fixture = makeCompleteRecording()
+        fixture.session.dictation = DictationSession(recordings: [DictationRecordingMetadata(id: fixture.takeID, captureMode: .clean)])
+        fixture.session.brief?.takes[0].intervalIDs = []
+        fixture.session.segments.removeLast()
+        let words = ["The", "the", "code", "is", "I", "I", "think", "we", "should", "we", "should", "go."]
+        let starts = [0.0, 0.1, 0.2, 0.4, 0.5, 1.15, 1.35, 1.55, 1.8, 2.45, 2.65, 2.85]
+        let timed = words.indices.map { TimedSpeechWord(word: words[$0], startTime: starts[$0], endTime: starts[$0] + 0.1) }
+        let text = words.joined(separator: " ")
+        var revision = TranscriptRevision(rawText: text, text: text,
+            segmentIDs: fixture.session.segments.map(\.id), startTime: 0, endTime: 4)
+        revision.recordDictationPauses(in: timed)
+        fixture.session.transcripts = [try JSONDecoder().decode(TranscriptRevision.self, from: JSONEncoder().encode(revision))]
+        let source = try WorkspaceModel.completeDictationText(in: fixture.session, takeID: fixture.takeID)
+        #expect(source.text == "The code is I I think we should we should go.")
+        for candidate in ["The code is I think we should we should go.", "The code is I I think we should go."] {
+            #expect(throws: DictationTransformError.changedContent) {
+                try WorkspaceModel.validateBoundaryRepetitions(in: fixture.session, source: source, output: candidate)
+            }
+        }
+
+        // Old recordings, unusable evidence and later content edits have no inferred pause.
+        var legacy = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(revision)) as? [String: Any])
+        legacy.removeValue(forKey: "dictationPauses")
+        let archived = try JSONSerialization.data(withJSONObject: legacy)
+        fixture.session.transcripts = [try JSONDecoder().decode(TranscriptRevision.self, from: archived)]
+        #expect(try WorkspaceModel.completeDictationText(in: fixture.session, takeID: fixture.takeID).text.contains("is I think"))
+        revision.text = "The code is I think we should go."
+        fixture.session.transcripts = [revision]
+        #expect(try WorkspaceModel.completeDictationText(in: fixture.session, takeID: fixture.takeID).text == revision.text)
+        revision.rawText = "Unrelated audio."
+        revision.recordDictationPauses(in: timed)
+        #expect(revision.dictationPauses == nil)
+        revision.rawText = text
+        var invalid = timed
+        invalid[2] = TimedSpeechWord(word: words[2], startTime: .nan, endTime: 0.3)
+        revision.recordDictationPauses(in: invalid)
+        #expect(revision.dictationPauses == nil)
+    }
+
     @Test("A complete multi-segment speech window is accepted without duplicating its text")
     func groupedWindowIsEmittedOnce() throws {
         var fixture = makeCompleteRecording()
@@ -794,6 +1195,7 @@ private final class CoordinatorBackend: DictationRecordingBackend {
     var failSaving: DictationDeliveryState?
     /// Mirrors WorkspaceModel.dictationSave, which begins with `try Task.checkCancellation()`.
     var checksCancellationOnSave = false
+    var prerollArmed = false
     var saved: [Saved] = []
     var allHandles: [DictationRecordingHandle] = []
     let trace: CoordinatorTrace
@@ -827,6 +1229,8 @@ private final class CoordinatorBackend: DictationRecordingBackend {
         metadata = DictationRecordingMetadata(id: recording.takeID, state: .recording)
         return recording
     }
+    func dictationArmMicrophone() { prerollArmed = true }
+    func dictationDisarmMicrophone() { prerollArmed = false }
     func dictationPause(_ handle: DictationRecordingHandle) async throws {
         allHandles.append(handle)
         await enter(.pause)
@@ -872,6 +1276,7 @@ private final class CoordinatorAdapter: DictationDeliveryAdapter {
     var focusReads = 0
     var snapshotReads = 0
     var writeCount = 0
+    var beforeStartInspection: (@MainActor () async -> Void)?
     /// Runs right after the external write, before delivery confirms it.
     var onWrite: (@MainActor () -> Void)?
     let trace: CoordinatorTrace
@@ -884,6 +1289,11 @@ private final class CoordinatorAdapter: DictationDeliveryAdapter {
     func focusedField(in application: DictationDeliveryApplication) throws -> any DictationDeliveryField {
         focusReads += 1
         return field
+    }
+    func inspectStartField(in application: DictationDeliveryApplication) async throws -> (any DictationDeliveryField, DictationFieldMetadata) {
+        await beforeStartInspection?()
+        let field = try focusedField(in: application)
+        return (field, try metadata(for: field))
     }
     func sameField(_ lhs: any DictationDeliveryField, _ rhs: any DictationDeliveryField) -> Bool { lhs === rhs }
     func metadata(for field: any DictationDeliveryField) throws -> DictationFieldMetadata {
@@ -948,9 +1358,13 @@ private final class ManualAccessibilityAdapter: DictationDeliveryAdapter {
 
 @MainActor
 private struct CoordinatorRig {
+    /// What the rig's clipboard holds before anything copies to it.
+    static let clipboardSentinel = "Clipboard before dictation"
     let trace: CoordinatorTrace
     let backend: CoordinatorBackend
     let adapter: CoordinatorAdapter
+    /// One named test clipboard, reset for each rig, so Copy never touches the user's clipboard.
+    let pasteboard = NSPasteboard(name: NSPasteboard.Name("Keystorm-DictationCoordinatorTests"))
     let coordinator: DictationCoordinator
     init() {
         let trace = CoordinatorTrace()
@@ -961,5 +1375,8 @@ private struct CoordinatorRig {
         self.adapter = adapter
         coordinator = DictationCoordinator(backend: backend, delivery: DictationDeliveryService(adapter: adapter,
             ownBundleIdentifier: "test.Keystorm", ownProcessIdentifier: 999))
+        pasteboard.clearContents()
+        pasteboard.setString(Self.clipboardSentinel, forType: .string)
+        coordinator.pasteboard = pasteboard
     }
 }

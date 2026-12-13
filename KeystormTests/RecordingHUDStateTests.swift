@@ -73,6 +73,14 @@ struct RecordingHUDStateTests {
         #expect(value.snapshot.transcript == "Keep everything local.")
     }
 
+    @Test func anUntimedPreviewAfterAPauseRetainsTheSavedClause() {
+        var value = state()
+        value.receivedTranscript(segmentID: UUID(), startTime: 0, endTime: 5,
+            text: "Saved clause.", isComplete: true)
+        value.receivedPreview(text: "Next clause.", words: [], startTime: 5.3, endTime: 6)
+        #expect(value.snapshot.transcript == "Saved clause.\n\nNext clause.")
+    }
+
     @Test func blankPreviewClearsOnlyEphemeralTextAndKeepsItsHighWaterMark() {
         var value = state()
         value.receivedTranscript(segmentID: UUID(), startTime: 0, endTime: 5,

@@ -5,6 +5,39 @@ import os
 @testable import Keystorm
 
 struct LiveAudioBufferTests {
+    @Test func waitingForAudioHandlesBothBufferedSamplesAndClose() async throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let preview = LiveAudioBuffer(format: format, intervalID: UUID())
+        defer { preview.close() }
+        let audio = try samples(format: format, frames: 1_600, values: [0.25])
+        async let opening: Void = preview.waitForSamples(after: 0, minimumSamples: 4_800)
+        await feed(preview, buffer: audio, count: 3, startFrame: 0, rate: 16_000)
+        await opening
+        // Availability may precede the registration on the conversion queue.
+        await preview.waitForSamples(after: 0, minimumSamples: 4_800)
+        let first = try #require(await preview.snapshot(after: 0, minimumSamples: 4_800))
+        #expect(first.samples.count == 4_800)
+        async let closed: Void = preview.waitForSamples(after: first.sequence, minimumSamples: 4_800)
+        preview.close()
+        await closed
+        #expect(await preview.snapshot(after: first.sequence) == nil)
+    }
+
+    @Test func firstWindowWaitsForLateThirdCaptureCallback() async throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let preview = LiveAudioBuffer(format: format, intervalID: UUID())
+        defer { preview.close() }
+        let audio = try samples(format: format, frames: 1_600, values: [0.25])
+        await feed(preview, buffer: audio, count: 2, startFrame: 0, rate: 16_000)
+        let producer = Task {
+            try await Task.sleep(for: .milliseconds(340))
+            preview.enqueue(audio, timestamp: timestamp(frame: 3_200, rate: 16_000))
+        }
+        defer { producer.cancel() }
+        await preview.waitForSamples(after: 0, minimumSamples: 4_800)
+        #expect(await preview.snapshot(after: 0, minimumSamples: 4_800)?.sequence == 3)
+    }
+
     @Test func monoPreviewStartsBeforeDurableSegmentAndOwnsItsSamples() async throws {
         let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
         let interval = UUID()
@@ -16,6 +49,8 @@ struct LiveAudioBufferTests {
             _ = await preview.diagnostics()
         }
         #expect(await preview.snapshot(after: 0) == nil)
+        let opening = try #require(await preview.snapshot(after: 0, minimumSamples: 4_800))
+        #expect(opening.samples.count == 11_200)
         for index in 7..<10 {
             preview.enqueue(buffer, timestamp: timestamp(frame: 96_000 + Int64(index * 1_600), rate: 16_000))
             _ = await preview.diagnostics()
@@ -115,6 +150,29 @@ struct LiveAudioBufferTests {
         #expect(closed.isClosed)
         #expect(closed.retainedSamples == 0)
         #expect(await preview.snapshot(after: 0) == nil)
+    }
+
+    @Test func replayBurstLeavesRoomForTheFirstLivePacket() async throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let queue = DispatchQueue(label: "Keystorm.test.preroll-handoff")
+        let preview = LiveAudioBuffer(format: format, intervalID: UUID(), processingQueue: queue)
+        defer { preview.close() }
+        let held = try samples(format: format, frames: 1_600, values: [0.25])
+        let live = try samples(format: format, frames: 1_600, values: [0.75])
+        queue.suspend()
+        for index in 0..<40 {
+            var time = timestamp(frame: Int64(index * 1_600), rate: 16_000)
+            time.isPreroll = true
+            preview.enqueue(held, timestamp: time)
+        }
+        preview.enqueue(live, timestamp: timestamp(frame: 64_000, rate: 16_000))
+        queue.resume()
+        let window = try #require(await preview.snapshot(after: 0))
+        #expect(window.samples.first == 0.25)
+        #expect(window.samples.last == 0.75)
+        #expect(window.startTime == 0)
+        #expect(window.samples.count == 65_600)
+        #expect(window.droppedBuffers == 0)
     }
 
     @Test func previewOverflowCannotDropDurableWriterAudioAndRecoveryDoesNotSplice() async throws {

@@ -11,6 +11,7 @@ import os
 struct LocalModelSmokeTests {
     @Test("Installed Ultra and Qwen run locally with bounded jobs",
           .enabled(if: ProcessInfo.processInfo.environment["KEYSTORM_RUN_MODEL_SMOKE"] == "1"),
+          .exclusiveModelUse,
           .timeLimit(.minutes(10)))
     func installedLocalRuntime() async throws {
         let models = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
@@ -107,7 +108,9 @@ struct LocalModelSmokeTests {
         #expect(brief.isReviewed)
         memory["afterWarmEdit"] = await inference.memorySnapshot()
         #expect(memory["afterWarmEdit"]?["grammarTokenizerBuilds"] == 1)
-        #expect(memory["afterWarmEdit"]?["grammarSchemaCompilations"] == 2)
+        // One more than the edits alone: loading the text model compiles the Clean schema in the background
+        // (`GrammarWarmup`), so a dictation's first Clean never waits for it.
+        #expect(memory["afterWarmEdit"]?["grammarSchemaCompilations"] == 3)
         let repeatedStarted = ContinuousClock.now
         let repeatedEdits = try await inference.proposeBriefEdits(command: commandText, document: originalBrief, targetSection: .changes,
             selectedBlockIDs: [passage.id], sources: [commandSource], config: textConfig)
@@ -115,13 +118,17 @@ struct LocalModelSmokeTests {
         #expect(repeatedEdits == edits)
         memory["afterCachedEdit"] = await inference.memorySnapshot()
         #expect(memory["afterCachedEdit"]?["grammarTokenizerBuilds"] == 1)
+        // The same total as before the background compile: it moved earlier, it did not add work.
         #expect(memory["afterCachedEdit"]?["grammarSchemaCompilations"] == 3)
         #expect(memory["afterCachedEdit"]?["grammarMatchersCreated"] == 3)
+        // Releasing text unloads it inside the worker; shutting down ends the process.
         await inference.releaseText()
+        memory["afterTextRelease"] = await inference.memorySnapshot()
+        #expect(memory["afterTextRelease"]?["textModelLoaded"] == 0)
+        await inference.shutdown()
         memory["afterTextTeardown"] = await inference.memorySnapshot()
         #expect(memory["afterTextTeardown"]?["workerPID"] == 0)
         #expect(kill(Int32(textPID), 0) == -1 && errno == ESRCH)
-        await inference.shutdown()
         let report = LocalSmokeReport(hardware: hardwareModel(),
             physicalRAM: ProcessInfo.processInfo.physicalMemory,
             os: ProcessInfo.processInfo.operatingSystemVersionString,

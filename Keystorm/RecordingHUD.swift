@@ -5,6 +5,7 @@ import SwiftUI
 /// A bounded presentation value. Audio and full transcript ownership stay in the workspace.
 struct RecordingHUDSnapshot: Equatable {
     var isRecording: Bool
+    var isDictation = false
     var title: String
     var transcript: String
     var status: String
@@ -19,6 +20,7 @@ final class RecordingHUDController {
     private let onStop: @MainActor () -> Void
     private let onOpenBrief: @MainActor () -> Void
     private var panel: RecordingHUDPanel?
+    var isPreviewVisible: Bool { panel?.occlusionState.contains(.visible) == true && panel?.isVisible == true }
 
     init(
         onStop: @escaping @MainActor () -> Void,
@@ -61,9 +63,12 @@ final class RecordingHUDController {
         panel.isMovableByWindowBackground = true
         panel.isReleasedWhenClosed = false
         panel.animationBehavior = .none
-        panel.contentView = RecordingHUDHostingView(
+        let host = RecordingHUDHostingView(
             rootView: RecordingHUDView(state: state, onStop: onStop, onOpenBrief: onOpenBrief)
         )
+        // Fixed-size panel: see `DictationHUDController.makePanel`.
+        host.sizingOptions = []
+        panel.contentView = host
         self.panel = panel
         return panel
     }
@@ -108,23 +113,19 @@ private struct RecordingHUDView: View {
     let onOpenBrief: @MainActor () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            RecordingHUDHeader(
-                isRecording: state.snapshot.isRecording,
-                title: state.snapshot.title,
-                elapsed: state.snapshot.elapsed
-            )
+        VStack(alignment: .leading, spacing: 8) {
+            RecordingHUDHeader(isRecording: state.snapshot.isRecording,
+                               title: state.snapshot.title, elapsed: state.snapshot.elapsed)
             RecordingHUDTranscript(transcript: state.snapshot.transcript)
-            RecordingHUDFooter(
-                isRecording: state.snapshot.isRecording,
-                status: state.snapshot.status,
-                onStop: { onStop() },
-                onOpenBrief: { onOpenBrief() }
-            )
+            Spacer(minLength: 0)
+            RecordingHUDFooter(isRecording: state.snapshot.isRecording, status: state.snapshot.status,
+                               onStop: onStop, onOpenBrief: onOpenBrief)
         }
-        .padding(20)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .modifier(RecordingHUDSurface())
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .glassEffect(.regular, in: .rect(cornerRadius: 24))
+        .padding(8)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("recordingHUD")
     }
@@ -134,27 +135,28 @@ private struct RecordingHUDHeader: View {
     let isRecording: Bool
     let title: String
     let elapsed: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Circle()
-                        .fill(isRecording ? Color.red : Color.secondary)
-                        .frame(width: 6, height: 6)
+                    // Decorative: the word beside it carries the state. Red only while the microphone is open.
+                    Image(systemName: "circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(isRecording ? Color.red : Color.secondary)
+                        .symbolEffect(.pulse, isActive: isRecording && !reduceMotion)
                         .accessibilityHidden(true)
                     Text(isRecording ? LocalizedStringKey("Recording") : LocalizedStringKey("Recorded take"))
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
                 }
                 Text(title)
-                    .font(.callout.weight(.semibold))
+                    .font(.headline)
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
             Text(elapsed)
                 .font(.body.monospacedDigit())
-                .foregroundStyle(.secondary)
                 .accessibilityLabel("Elapsed time: \(elapsed)")
         }
     }
@@ -162,6 +164,7 @@ private struct RecordingHUDHeader: View {
 
 private struct RecordingHUDTranscript: View {
     let transcript: String
+    @ScaledMetric(relativeTo: .title3) private var viewportHeight: CGFloat = 78
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -169,7 +172,6 @@ private struct RecordingHUDTranscript: View {
                 VStack(alignment: .leading, spacing: 0) {
                     if transcript.isEmpty {
                         Text("Listening…")
-                            .foregroundStyle(.secondary)
                             .accessibilityIdentifier("recordingHUDTranscript")
                     } else {
                         Text(transcript)
@@ -181,7 +183,7 @@ private struct RecordingHUDTranscript: View {
                 .lineSpacing(3)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(height: 78)
+            .frame(height: viewportHeight)
             .scrollIndicators(.hidden)
             .defaultScrollAnchor(.bottom)
             .onChange(of: transcript) { _, _ in
@@ -198,38 +200,23 @@ private struct RecordingHUDFooter: View {
     let onOpenBrief: @MainActor () -> Void
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             Text(status)
                 .font(.caption)
-                .foregroundStyle(.secondary)
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            Button("Open brief") { onOpenBrief() }
-                .buttonStyle(.borderless)
+            Button("Open brief", action: onOpenBrief)
                 .accessibilityIdentifier("recordingHUDOpenBrief")
-            Button(action: { onStop() }) {
-                Label(
-                    isRecording ? LocalizedStringKey("Stop") : LocalizedStringKey("Dismiss"),
-                    systemImage: isRecording ? "stop.fill" : "xmark"
-                )
+            Button(action: onStop) {
+                if isRecording {
+                    Label("Stop", systemImage: "stop.fill")
+                } else {
+                    Label("Dismiss", systemImage: "xmark")
+                }
             }
-            .buttonStyle(.borderedProminent)
-            .tint(isRecording ? Color.red : Color.accentColor)
             .accessibilityIdentifier("recordingHUDStop")
         }
-        .controlSize(.regular)
-    }
-}
-
-private struct RecordingHUDSurface: ViewModifier {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
-    func body(content: Content) -> some View {
-        if reduceTransparency {
-            content.background(Color(nsColor: .windowBackgroundColor), in: .rect(cornerRadius: 24))
-        } else {
-            content.glassEffect(.regular, in: .rect(cornerRadius: 24))
-        }
+        .buttonStyle(.borderless)
     }
 }
 

@@ -13,6 +13,10 @@ nonisolated enum TextPrewarmOutcome: String, Codable, CaseIterable, Sendable {
     case installing
     /// Another worker job was running. Warming never queues behind or interrupts it.
     case busy
+    /// The last resident snapshot is being invalidated by an in-flight unload.
+    case releasing
+    /// The system has asked for memory back. Only user-requested inference may load weights.
+    case memoryPressure
     /// Loading failed, for example without headroom to keep it beside the speech model.
     case failed
     case cancelled
@@ -20,6 +24,8 @@ nonisolated enum TextPrewarmOutcome: String, Codable, CaseIterable, Sendable {
 
 /// Fixed prewarm parameters shared by the client, the workspace and the metrics report.
 nonisolated enum TextPrewarmPolicy {
+    /// Give a visible dictation its first speech decode before prewarming a cold text model.
+    static let maximumPreviewLeadSeconds = 0.6
     /// Runtime metric for a load this prewarm performed. Other outcomes did no model work.
     static let metricKind = "text.prewarm"
     /// Runtime metric for how long Finish waited for speech or prewarm work already in flight.
@@ -27,8 +33,12 @@ nonisolated enum TextPrewarmPolicy {
     /// The 2026-10-19 residency run measured about 1.6 s to load and 0.8 s for grammar
     /// resources. A stuck warm-up ends the worker long before the transform's own limit.
     static let workerTimeoutSeconds: UInt64 = 60
-    /// Finish joins in-flight speech or prewarm work for at most this long, then cancels it as before.
-    static let finishJoinLimit: Duration = .seconds(8)
+    /// Finish joins in-flight speech or prewarm work for at most this long, then cancels it. A healthy load takes
+    /// about 2 s; one that re-verifies 3 GB of weights or meets memory pressure can pass 8 s, and cancelling it only
+    /// starts the same load again from zero. The prewarm's own 60 s worker limit still ends a stuck load.
+    static let finishJoinLimit: Duration = .seconds(20)
+    /// Speech work Finish joins is short by nature; past this something is wrong, so it is cancelled sooner.
+    static let finishSpeechJoinLimit: Duration = .seconds(8)
 
     /// Only a Finish that runs the text model benefits. Verbatim never loads it.
     static func warmsText(for mode: DictationQuickMode, textModelInstalled: Bool) -> Bool {
@@ -53,6 +63,7 @@ final class TextPrewarmController {
 
     private let prewarm: Prewarm
     private var armedEpoch: UUID?
+    private var releaseRetryEpoch: UUID?
     private(set) var isRunning = false
     private(set) var lastRun: TextPrewarmRun?
 
@@ -63,9 +74,20 @@ final class TextPrewarmController {
     /// Arms exactly one prewarm for this capture when its Finish will run the text model.
     func arm(epoch: UUID, mode: DictationQuickMode, textModelInstalled: Bool) {
         armedEpoch = TextPrewarmPolicy.warmsText(for: mode, textModelInstalled: textModelInstalled) ? epoch : nil
+        releaseRetryEpoch = armedEpoch
     }
 
-    func disarm() { armedEpoch = nil }
+    func disarm() {
+        armedEpoch = nil
+        releaseRetryEpoch = nil
+    }
+
+    /// The next normal preview cycle can try once after a collision with idle unloading.
+    func retryAfterRelease(epoch: UUID) {
+        guard releaseRetryEpoch == epoch else { return }
+        releaseRetryEpoch = nil
+        armedEpoch = epoch
+    }
 
     func isArmed(for epoch: UUID) -> Bool { armedEpoch == epoch && !isRunning }
 
@@ -91,8 +113,8 @@ final class TextPrewarmController {
     }
 }
 
-/// Waits for model work already in flight without cancelling it. Cancelling an in-flight
-/// worker request ends the worker process and every resident model, so Finish joins first.
+/// Waits for model work already in flight without cancelling it. A cancelled worker request keeps running in the
+/// worker until it ends or its grace runs out (then the worker and every resident model go), so Finish joins first.
 @MainActor
 enum ModelWorkJoin {
     /// Returns true when `task` finished within `limit`. Otherwise the task keeps running.

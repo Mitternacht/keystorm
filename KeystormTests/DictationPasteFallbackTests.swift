@@ -12,10 +12,10 @@ struct DictationPasteFallbackTests {
     // MARK: Capture
 
     @Test("A generic app field is captured from metadata alone: no field text, fingerprint or nearby context")
-    func genericAppCaptureNeverReadsFieldText() throws {
+    func genericAppCaptureNeverReadsFieldText() async throws {
         let adapter = PasteFallbackTestAdapter()
         let service = makeService(adapter)
-        let capture = service.captureForStart(contextSettings: .init(mode: .nearbyText), pasteIntoOtherApps: true)
+        let capture = await service.captureForStart(contextSettings: .init(mode: .nearbyText), pasteIntoOtherApps: true)
         guard case .ready(let target) = capture.target else {
             Issue.record("A qualified text field in another app must become a paste fallback destination.")
             return
@@ -40,21 +40,21 @@ struct DictationPasteFallbackTests {
         PasteFallbackRole(role: "AXTextField", subrole: "AXSearchField", bundle: "com.google.Chrome"),
         PasteFallbackRole(role: "AXComboBox", subrole: nil, bundle: "com.apple.mail")
     ])
-    func textEntryRolesQualify(_ fixture: PasteFallbackRole) throws {
+    func textEntryRolesQualify(_ fixture: PasteFallbackRole) async throws {
         let adapter = PasteFallbackTestAdapter()
         adapter.app.bundleIdentifier = fixture.bundle
         adapter.fieldMetadata.role = fixture.role
         adapter.fieldMetadata.subrole = fixture.subrole
-        let target = try readyTarget(makeService(adapter))
+        let target = try await readyTarget(makeService(adapter))
         #expect(target.strategy == .pasteFallback)
         #expect(adapter.snapshotReads == 0)
     }
 
     @Test("With the setting off, other apps stay Copy-only and are not inspected")
-    func settingOffKeepsCopyOnly() {
+    func settingOffKeepsCopyOnly() async {
         let adapter = PasteFallbackTestAdapter()
         let service = makeService(adapter)
-        guard case .unavailable(let failure) = service.captureTarget(pasteIntoOtherApps: false) else {
+        guard case .unavailable(let failure) = await service.captureTarget(pasteIntoOtherApps: false) else {
             Issue.record("The paste fallback must stay off when the setting is off.")
             return
         }
@@ -75,11 +75,11 @@ struct DictationPasteFallbackTests {
         // Electron terminals.
         "com.termius-dmg.mac", "com.termius.mac", "dev.commandline.waveterm"
     ])
-    func terminalsAreCopyOnly(_ identifier: String) {
+    func terminalsAreCopyOnly(_ identifier: String) async {
         let adapter = PasteFallbackTestAdapter()
         adapter.app.bundleIdentifier = identifier
         let service = makeService(adapter)
-        guard case .unavailable(let failure) = service.captureTarget(pasteIntoOtherApps: true) else {
+        guard case .unavailable(let failure) = await service.captureTarget(pasteIntoOtherApps: true) else {
             Issue.record("A terminal must never receive a paste.")
             return
         }
@@ -91,11 +91,11 @@ struct DictationPasteFallbackTests {
     }
 
     @Test("Excluded apps block recording before any field access, even with paste enabled")
-    func excludedAppIsNotInspected() {
+    func excludedAppIsNotInspected() async {
         let adapter = PasteFallbackTestAdapter()
         adapter.app.bundleIdentifier = "com.1password.1password"
         let service = makeService(adapter)
-        guard case .unavailable(let failure) = service.captureTarget(pasteIntoOtherApps: true) else {
+        guard case .unavailable(let failure) = await service.captureTarget(pasteIntoOtherApps: true) else {
             Issue.record("Excluded apps must refuse capture.")
             return
         }
@@ -110,10 +110,10 @@ struct DictationPasteFallbackTests {
         "com.lastpass.LastPass", "com.dashlane.dashlanephonefinal", "in.sinew.Enpass-Desktop",
         "me.proton.pass.electron", "com.agilebits.onepassword-osx", "com.agilebits.onepassword4"
     ])
-    func passwordManagersAreExcluded(_ identifier: String) {
+    func passwordManagersAreExcluded(_ identifier: String) async {
         let adapter = PasteFallbackTestAdapter()
         adapter.app.bundleIdentifier = identifier
-        let capture = makeService(adapter).captureForStart(contextSettings: .init(mode: .nearbyText), pasteIntoOtherApps: true)
+        let capture = await makeService(adapter).captureForStart(contextSettings: .init(mode: .nearbyText), pasteIntoOtherApps: true)
         guard case .unavailable(let failure) = capture.target else {
             Issue.record("A password manager must refuse capture.")
             return
@@ -133,7 +133,7 @@ struct DictationPasteFallbackTests {
     @Test("Secure fields block recording without reading text or selection", arguments: [
         PasteFallbackSecureField.subrole, .role, .protectedContent
     ])
-    func secureFieldIsRefused(_ variant: PasteFallbackSecureField) {
+    func secureFieldIsRefused(_ variant: PasteFallbackSecureField) async {
         let adapter = PasteFallbackTestAdapter()
         switch variant {
         case .subrole: adapter.fieldMetadata.role = "AXTextField"; adapter.fieldMetadata.subrole = "AXSecureTextField"
@@ -141,7 +141,7 @@ struct DictationPasteFallbackTests {
         case .protectedContent: adapter.fieldMetadata.isProtected = true
         }
         let service = makeService(adapter)
-        guard case .unavailable(let failure) = service.captureTarget(pasteIntoOtherApps: true) else {
+        guard case .unavailable(let failure) = await service.captureTarget(pasteIntoOtherApps: true) else {
             Issue.record("A secure field must never become a paste destination.")
             return
         }
@@ -154,7 +154,7 @@ struct DictationPasteFallbackTests {
     @Test("Non-text, disabled, read-only and unknown-subrole elements stay Copy-only", arguments: [
         PasteFallbackUnsupported.group, .webArea, .button, .disabled, .notEditable, .unknownSubrole, .otherProcess
     ])
-    func unsupportedElementsAreRefused(_ reason: PasteFallbackUnsupported) {
+    func unsupportedElementsAreRefused(_ reason: PasteFallbackUnsupported) async {
         let adapter = PasteFallbackTestAdapter()
         switch reason {
         case .group: adapter.fieldMetadata.role = "AXGroup"
@@ -168,7 +168,7 @@ struct DictationPasteFallbackTests {
         case .otherProcess: adapter.fieldMetadata.processIdentifier += 1
         }
         let service = makeService(adapter)
-        guard case .unavailable(let failure) = service.captureTarget(pasteIntoOtherApps: true) else {
+        guard case .unavailable(let failure) = await service.captureTarget(pasteIntoOtherApps: true) else {
             Issue.record("Unsupported elements must not become destinations.")
             return
         }
@@ -178,11 +178,11 @@ struct DictationPasteFallbackTests {
     }
 
     @Test("Missing Accessibility or event access never inspects or prompts", arguments: [false, true])
-    func missingPermissionsAreCopyOnly(_ trustedWithoutEvents: Bool) {
+    func missingPermissionsAreCopyOnly(_ trustedWithoutEvents: Bool) async {
         let adapter = PasteFallbackTestAdapter()
         if trustedWithoutEvents { adapter.canPostPasteEvents = false } else { adapter.isTrusted = false }
         let service = makeService(adapter)
-        guard case .unavailable(let failure) = service.captureTarget(pasteIntoOtherApps: true) else {
+        guard case .unavailable(let failure) = await service.captureTarget(pasteIntoOtherApps: true) else {
             Issue.record("Capture must fail without the required permissions.")
             return
         }
@@ -197,11 +197,11 @@ struct DictationPasteFallbackTests {
     }
 
     @Test("No focused element means Copy, never an app-level paste")
-    func missingFocusedElementIsUnavailable() {
+    func missingFocusedElementIsUnavailable() async {
         let adapter = PasteFallbackTestAdapter()
         adapter.focusThrows = true
         let service = makeService(adapter)
-        guard case .unavailable(let failure) = service.captureTarget(pasteIntoOtherApps: true) else {
+        guard case .unavailable(let failure) = await service.captureTarget(pasteIntoOtherApps: true) else {
             Issue.record("A missing focused element must not become a destination.")
             return
         }
@@ -214,11 +214,11 @@ struct DictationPasteFallbackTests {
     }
 
     @Test("TextEdit keeps its qualified adapter when paste is enabled")
-    func textEditKeepsQualifiedPath() throws {
+    func textEditKeepsQualifiedPath() async throws {
         let adapter = PasteFallbackTestAdapter()
         adapter.app = DictationDeliveryApplication(processIdentifier: 77, bundleIdentifier: "com.apple.TextEdit", name: "TextEdit")
         adapter.fieldMetadata.selectedTextIsSettable = true
-        let target = try readyTarget(makeService(adapter))
+        let target = try await readyTarget(makeService(adapter))
         #expect(target.strategy == .qualifiedTextEdit)
         #expect(adapter.snapshotReads > 0)
         #expect(adapter.manualAccessibilityReads == 0)
@@ -230,12 +230,12 @@ struct DictationPasteFallbackTests {
 
     @Test("An xterm.js terminal input inside an editor or web app is Copy-only at Start, without touching the app",
           arguments: ["com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92", "com.google.Chrome"])
-    func embeddedTerminalInputIsCopyOnly(_ identifier: String) throws {
+    func embeddedTerminalInputIsCopyOnly(_ identifier: String) async throws {
         let adapter = PasteFallbackTestAdapter()
         adapter.app.bundleIdentifier = identifier
         adapter.fieldMetadata.isTerminalInput = true
         #expect(!adapter.fieldMetadata.acceptsPasteFallback)
-        let capture = makeService(adapter).captureForStart(contextSettings: .init(mode: .nearbyText), pasteIntoOtherApps: true)
+        let capture = await makeService(adapter).captureForStart(contextSettings: .init(mode: .nearbyText), pasteIntoOtherApps: true)
         let failure = try #require(captureFailure(capture.target), "A terminal input must never become a destination.")
         #expect(failure == .copyOnlyApplication)
         #expect(!failure.blocksRecording, "Dictating into a terminal stays useful with manual copy.")
@@ -260,13 +260,221 @@ struct DictationPasteFallbackTests {
         #expect(DictationFieldMetadata.isTerminalInput(domClassList: markers.classes, labels: markers.labels) == markers.isTerminal)
     }
 
+    @Test("Codex exposes its editor late without AXManualAccessibility. Paste only once at the original caret")
+    func delayedCodexEditor() async throws {
+        let adapter = codexWithoutFocus()
+        let clock = WarmUpTestClock()
+        clock.onSleep = { count in if count == 2 { adapter.focusThrows = false } }
+        let service = makeService(adapter, warmUp: clock.warmUp())
+        let target = try await readyTarget(service)
+        #expect(clock.sleeps.count == 2)
+        #expect(adapter.manualAccessibilityWrites.isEmpty)
+        let receipt = await service.deliver("Hallo", to: target, deliveryID: UUID())
+        await service.waitForClipboardRestoration()
+        #expect(receipt.outcome == .pasted)
+        #expect(adapter.performCount == 1)
+        #expect(adapter.pasteOperation?.restoreCount == 1)
+        #expect(adapter.snapshotReads == 0)
+    }
+
+    @Test("A missing Codex editor never permits a blind paste or a protected field")
+    func codexRecoveryRequiresSafeFocus() async {
+        let adapter = codexWithoutFocus()
+        let clock = WarmUpTestClock()
+        let service = makeService(adapter, warmUp: clock.warmUp())
+        let missing = await service.captureTarget(pasteIntoOtherApps: true)
+        #expect(captureFailure(missing) == .unavailableField)
+        #expect(!clock.sleeps.isEmpty)
+        #expect(clock.sleeps.reduce(.zero, +) <= DictationAccessibilityWarmUp.standardTimeout)
+        clock.onSleep = { _ in
+            adapter.focusThrows = false
+            adapter.fieldMetadata.isProtected = true
+        }
+        let protected = await service.captureTarget(pasteIntoOtherApps: true)
+        #expect(captureFailure(protected) == .secureField)
+        #expect(adapter.selectionReads == 0)
+        #expect(adapter.snapshotReads == 0)
+        #expect(adapter.fallbackPreparations == 0)
+    }
+
+    @Test("Leaving Codex during discovery or moving its caret after capture cancels paste")
+    func codexRecoveryDoesNotRetarget() async throws {
+        let adapter = codexWithoutFocus()
+        let original = adapter.app
+        let clock = WarmUpTestClock()
+        clock.onSleep = { _ in adapter.app.processIdentifier += 1 }
+        let service = makeService(adapter, warmUp: clock.warmUp())
+        let switched = await service.captureTarget(pasteIntoOtherApps: true)
+        #expect(captureFailure(switched) == .targetChanged)
+        #expect(clock.sleeps.count == 1)
+        adapter.app = original
+        clock.onSleep = { _ in adapter.focusThrows = false }
+        let target = try await readyTarget(service)
+        adapter.selection = NSRange(location: 9, length: 0)
+        let receipt = await service.deliver("Hallo", to: target, deliveryID: UUID())
+        #expect(receipt.outcome == .targetChanged)
+        #expect(adapter.performCount == 0)
+        #expect(adapter.snapshotReads == 0)
+    }
+
+    @Test("An active Codex thread waits for its own composer. A different field or selection cannot inherit it",
+          arguments: ["composer", "other", "selected", "unfocused", "secure"])
+    func codexThreadFocusHandoff(_ outcome: String) async throws {
+        let adapter = codexWithoutFocus()
+        adapter.focusThrows = false
+        adapter.fieldMetadata.role = "AXGroup"
+        adapter.fieldMetadata.subrole = "AXLandmarkRegion"
+        let expected = PasteFallbackField()
+        adapter.composer = expected
+        let clock = WarmUpTestClock()
+        clock.onSleep = { count in
+            guard count == 2, outcome != "unfocused" else { return }
+            adapter.field = outcome == "other" ? PasteFallbackField() : expected
+            adapter.fieldMetadata.role = "AXTextArea"
+            adapter.fieldMetadata.subrole = nil
+            adapter.fieldMetadata.isProtected = outcome == "secure"
+            if outcome == "selected" { adapter.selection = NSRange(location: 0, length: 1) }
+        }
+        let service = makeService(adapter, warmUp: clock.warmUp())
+        let capture = await service.captureTarget(pasteIntoOtherApps: true)
+        switch outcome {
+        case "composer":
+            guard case .ready(let target) = capture else {
+                Issue.record("Expected to capture the composer after focus settled.")
+                return
+            }
+            let receipt = await service.deliver("Hallo", to: target, deliveryID: UUID())
+            #expect(receipt.outcome == .pasted)
+        case "secure": #expect(captureFailure(capture) == .secureField)
+        case "unfocused": #expect(captureFailure(capture) == .unavailableField)
+        default: #expect(captureFailure(capture) == .targetChanged)
+        }
+        #expect(adapter.focusRequests == 1)
+        #expect(adapter.performCount == (outcome == "composer" ? 1 : 0))
+        #expect(adapter.snapshotReads == 0)
+    }
+
+    @Test("An unidentified Codex field never becomes a destination", arguments: ["noCaret", "wrongProcess", "terminal", "unrelatedRegion"])
+    func codexUnsafeDestination(_ kind: String) async {
+        let adapter = codexWithoutFocus()
+        adapter.focusThrows = false
+        switch kind {
+        case "noCaret": adapter.selection = nil
+        case "wrongProcess": adapter.fieldMetadata.processIdentifier += 1
+        case "terminal": adapter.fieldMetadata.isTerminalInput = true
+        default:
+            adapter.fieldMetadata.role = "AXGroup"
+            adapter.fieldMetadata.subrole = "AXLandmarkRegion"
+        }
+        let service = makeService(adapter)
+        let result = await service.captureTarget(pasteIntoOtherApps: true)
+        #expect(captureFailure(result) != nil)
+        #expect(adapter.focusRequests == (kind == "unrelatedRegion" ? 1 : 0))
+        #expect(adapter.performCount == 0)
+        #expect(adapter.snapshotReads == 0)
+    }
+
+    @Test("Waiting for a Codex caret cannot switch to another field in the same window")
+    func codexDelayedCaretPinsFirstEditor() async {
+        let adapter = codexWithoutFocus()
+        adapter.focusThrows = false
+        adapter.selection = nil
+        let clock = WarmUpTestClock()
+        clock.onSleep = { _ in
+            adapter.field = PasteFallbackField()
+            adapter.selection = NSRange(location: 0, length: 1)
+        }
+        let service = makeService(adapter, warmUp: clock.warmUp())
+        let capture = await service.captureTarget(pasteIntoOtherApps: true)
+        #expect(captureFailure(capture) == .targetChanged)
+        #expect(adapter.selectionReads == 1)
+        #expect(adapter.focusRequests == 0)
+        #expect(adapter.snapshotReads == 0)
+    }
+
+    @Test("Codex may request focus only inside its own top-level document")
+    func codexComposerOrigin() throws {
+        let local = try #require(URL(string: "app://-/index.html"))
+        let external = try #require(URL(string: "https://example.org/"))
+        #expect(CodexComposer.isAppDocument(.webContent([local])))
+        #expect(!CodexComposer.isAppDocument(.webContent([external])))
+        #expect(!CodexComposer.isAppDocument(.webContent([external, local])))
+        #expect(!CodexComposer.isAppDocument(.webContent([nil])))
+        #expect(!CodexComposer.isAppDocument(.unavailable))
+        #expect(!CodexComposer.isAppDocument(.notWebContent))
+    }
+
+    @Test("Only one ProseMirror editor inside the Codex thread footer qualifies")
+    func codexComposerStructure() {
+        var tree = ["thread": ["messages", "footer"], "footer": ["wrapper"], "wrapper": ["body"],
+                    "body": ["editor", "button"], "messages": ["other"]]
+        var markers = ["thread": ["thread-scroll-container"], "footer": ["footer-ab"],
+                       "body": ["ComposerLayoutBody-cd"], "editor": ["ProseMirror"], "other": ["ProseMirror"]]
+        func locate() -> String? {
+            CodexComposer.locate(in: "thread", role: { node in
+                switch node {
+                case "editor", "other": "AXTextArea"
+                case "button": "AXButton"
+                default: "AXGroup"
+                }
+            }, classes: { markers[$0] ?? [] }, children: { tree[$0] ?? [] })
+        }
+        #expect(locate() == "editor")
+        tree["body"] = ["editor", "other"]
+        #expect(locate() == nil)
+        tree["body"] = ["editor"]
+        for key in ["thread", "body", "footer", "editor"] {
+            let saved = markers.removeValue(forKey: key)
+            #expect(locate() == nil)
+            markers[key] = saved
+        }
+        tree["wrapper"] = ["wrapper"]
+        #expect(locate() == nil)
+    }
+
+    @Test("Opt-in: resolve the active Codex composer without reading or inserting text",
+          .enabled(if: ProcessInfo.processInfo.environment["KEYSTORM_CHECK_CODEX_FOCUS"] == "1"))
+    func nativeCodexComposerCapture() async throws {
+        let service = DictationDeliveryService()
+        try #require(service.isAccessibilityTrusted && CGPreflightPostEventAccess())
+        let previous = NSWorkspace.shared.frontmostApplication
+        let codex = try #require(NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex").first)
+        defer { if codex.isActive { _ = previous?.activate(options: []) } }
+        _ = codex.activate(options: [])
+        for _ in 0..<20 where !codex.isActive { try await Task.sleep(for: .milliseconds(25)) }
+        let app = try #require(service.applicationAtStart())
+        try #require(app.processIdentifier == codex.processIdentifier && app.bundleIdentifier == "com.openai.codex")
+        let start = ContinuousClock.now
+        let result = await service.captureForStart(in: app, contextSettings: .init(mode: .off),
+                                                   pasteIntoOtherApps: true, exclusions: .empty)
+        guard case .ready(let target) = result.target else {
+            Issue.record("Codex editor unavailable: \(String(describing: captureFailure(result.target)))")
+            return
+        }
+        defer { service.releaseCapturedTarget(target) }
+        #expect(target.strategy == .pasteFallback)
+        #expect(target.contextExcerpt.isEmpty)
+        #expect(target.descriptor.processIdentifier == codex.processIdentifier)
+        print("Codex editor captured in \(start.duration(to: .now))")
+    }
+
+    private func codexWithoutFocus() -> PasteFallbackTestAdapter {
+        let adapter = PasteFallbackTestAdapter()
+        adapter.app.bundleIdentifier = "com.openai.codex"
+        adapter.app.name = "ChatGPT"
+        adapter.focusThrows = true
+        adapter.manualAccessibilityValue = nil
+        adapter.manualAccessibilityWriteSucceeds = false
+        return adapter
+    }
+
     // MARK: AXManualAccessibility
 
     @Test("A directly exposed field never reads or writes AXManualAccessibility, through delivery and release")
     func directFieldLeavesManualAccessibilityAlone() async throws {
         let adapter = PasteFallbackTestAdapter()
         let service = makeService(adapter)
-        let target = try readyTarget(service)
+        let target = try await readyTarget(service)
         #expect(await service.deliver("Hallo", to: target, deliveryID: UUID()).outcome == .pasted)
         service.releaseCapturedTarget(target)
         #expect(adapter.manualAccessibilityReads == 0)
@@ -275,7 +483,7 @@ struct DictationPasteFallbackTests {
 
     @Test("When the request still exposes no destination, the capture fails and turns AXManualAccessibility off again",
           arguments: [ManualAccessibilityRetry.noField, .unsupportedField, .secureField, .terminalInput])
-    func failedRetryRestoresManualAccessibility(_ retry: ManualAccessibilityRetry) {
+    func failedRetryRestoresManualAccessibility(_ retry: ManualAccessibilityRetry) async {
         let adapter = PasteFallbackTestAdapter()
         adapter.focusThrows = true
         adapter.onManualAccessibilityWrite = { enabled in
@@ -289,7 +497,7 @@ struct DictationPasteFallbackTests {
         }
         let clock = WarmUpTestClock()
         let service = makeService(adapter, warmUp: clock.warmUp())
-        #expect(captureFailure(service.captureTarget(pasteIntoOtherApps: true)) == retry.expectedFailure)
+        #expect(captureFailure(await service.captureTarget(pasteIntoOtherApps: true)) == retry.expectedFailure)
         #expect(adapter.manualAccessibilityReads == 1)
         #expect(adapter.manualAccessibilityWrites == [true, false])
         #expect(adapter.manualAccessibilityValue == false)
@@ -301,13 +509,13 @@ struct DictationPasteFallbackTests {
 
     @Test("An app that already reports AXManualAccessibility on, or rejects the request, is not retried, reset or waited for",
           arguments: [true, false])
-    func manualAccessibilityAlreadyOnOrRejectedIsLeftAlone(_ alreadyOn: Bool) {
+    func manualAccessibilityAlreadyOnOrRejectedIsLeftAlone(_ alreadyOn: Bool) async {
         let adapter = PasteFallbackTestAdapter()
         adapter.fieldMetadata.role = "AXWebArea"
         if alreadyOn { adapter.manualAccessibilityValue = true } else { adapter.manualAccessibilityWriteSucceeds = false }
         let clock = WarmUpTestClock()
         let service = makeService(adapter, warmUp: clock.warmUp())
-        #expect(captureFailure(service.captureTarget(pasteIntoOtherApps: true)) == .unsupportedField)
+        #expect(captureFailure(await service.captureTarget(pasteIntoOtherApps: true)) == .unsupportedField)
         #expect(adapter.manualAccessibilityReads == 1)
         #expect(adapter.manualAccessibilityWrites == (alreadyOn ? [] : [true]), "Never written back to false.")
         #expect(adapter.focusReads == 1)
@@ -319,7 +527,7 @@ struct DictationPasteFallbackTests {
     func deliveryRestoresManualAccessibility(_ outcome: DictationDeliveryOutcome) async throws {
         let adapter = PasteFallbackTestAdapter()
         let service = makeService(adapter)
-        let target = try grantedTarget(service, adapter)
+        let target = try await grantedTarget(service, adapter)
         #expect(target.strategy == .pasteFallback)
         #expect(adapter.manualAccessibilityWrites == [true])
         switch outcome {
@@ -338,7 +546,7 @@ struct DictationPasteFallbackTests {
     func releasingCaptureRestoresOnce() async throws {
         let adapter = PasteFallbackTestAdapter()
         let service = makeService(adapter)
-        let target = try grantedTarget(service, adapter)
+        let target = try await grantedTarget(service, adapter)
         service.releaseCapturedTarget(target)
         service.releaseCapturedTarget(target)
         #expect(adapter.manualAccessibilityWrites == [true, false])
@@ -354,7 +562,7 @@ struct DictationPasteFallbackTests {
         let service = makeService(adapter)
         weak var dropped: DictationCapturedTarget?
         do {
-            let target = try grantedTarget(service, adapter)
+            let target = try await grantedTarget(service, adapter)
             dropped = target
             #expect(adapter.manualAccessibilityWrites == [true])
         }
@@ -364,11 +572,11 @@ struct DictationPasteFallbackTests {
     }
 
     @Test("Captures that rely on the same AXManualAccessibility request keep it on until the last one ends")
-    func sharedManualAccessibilityEndsWithLastCapture() throws {
+    func sharedManualAccessibilityEndsWithLastCapture() async throws {
         let adapter = PasteFallbackTestAdapter()
         let service = makeService(adapter)
-        let first = try grantedTarget(service, adapter)
-        let second = try readyTarget(service)
+        let first = try await grantedTarget(service, adapter)
+        let second = try await readyTarget(service)
         #expect(adapter.manualAccessibilityReads == 1, "The second capture finds the field directly.")
         #expect(adapter.manualAccessibilityWrites == [true])
         service.releaseCapturedTarget(first)
@@ -378,13 +586,13 @@ struct DictationPasteFallbackTests {
     }
 
     @Test("While an earlier request is still in effect, a capture that finds no field neither asks again nor turns it off")
-    func activeManualAccessibilityIsNotRequestedTwice() throws {
+    func activeManualAccessibilityIsNotRequestedTwice() async throws {
         let adapter = PasteFallbackTestAdapter()
         let clock = WarmUpTestClock()
         let service = makeService(adapter, warmUp: clock.warmUp())
-        let first = try grantedTarget(service, adapter)
+        let first = try await grantedTarget(service, adapter)
         adapter.focusThrows = true
-        #expect(captureFailure(service.captureTarget(pasteIntoOtherApps: true)) == .unavailableField)
+        #expect(captureFailure(await service.captureTarget(pasteIntoOtherApps: true)) == .unavailableField)
         #expect(adapter.manualAccessibilityReads == 1)
         #expect(adapter.manualAccessibilityWrites == [true], "The earlier capture still relies on it.")
         #expect(clock.sleeps.isEmpty, "A capture sharing an earlier grant never waits.")
@@ -398,11 +606,11 @@ struct DictationPasteFallbackTests {
         adapter.readsOnPerform = false
         let service = makeService(adapter, timing: DictationPasteTiming(evidenceTimeout: .milliseconds(300),
             settleDelay: .milliseconds(5), pollInterval: .milliseconds(5)))
-        let direct = try readyTarget(service)
+        let direct = try await readyTarget(service)
         let inFlight = Task { @MainActor in await service.deliver("Hallo", to: direct, deliveryID: UUID()) }
         for _ in 0..<10_000 where adapter.performCount == 0 { await Task.yield() }
         try #require(adapter.performCount == 1, "The first delivery must be waiting for evidence after one paste.")
-        let granted = try grantedTarget(service, adapter)
+        let granted = try await grantedTarget(service, adapter)
         #expect(adapter.manualAccessibilityWrites == [true])
         let refused = await service.deliver("Hallo", to: granted, deliveryID: UUID())
         #expect(refused.outcome == .failed)
@@ -422,11 +630,11 @@ struct DictationPasteFallbackTests {
 
     @Test("A field exposed directly is captured at once: no poll, no wait and no AXManualAccessibility access",
           arguments: ["com.apple.Notes", "com.tinyspeck.slackmacgap"])
-    func directFieldNeverWaits(_ identifier: String) throws {
+    func directFieldNeverWaits(_ identifier: String) async throws {
         let adapter = PasteFallbackTestAdapter()
         adapter.app.bundleIdentifier = identifier
         let clock = WarmUpTestClock()
-        let target = try readyTarget(makeService(adapter, warmUp: clock.warmUp()))
+        let target = try await readyTarget(makeService(adapter, warmUp: clock.warmUp()))
         #expect(target.strategy == .pasteFallback)
         #expect(clock.sleeps.isEmpty)
         #expect(adapter.metadataReads == 1, "The direct attempt only.")
@@ -435,7 +643,7 @@ struct DictationPasteFallbackTests {
     }
 
     @Test("A field the app exposes while it builds its tree is captured on that poll, and AXManualAccessibility stays on until release")
-    func fieldExposedDuringWarmUpIsCaptured() throws {
+    func fieldExposedDuringWarmUpIsCaptured() async throws {
         let adapter = PasteFallbackTestAdapter()
         adapter.app = DictationDeliveryApplication(processIdentifier: 77, bundleIdentifier: "com.tinyspeck.slackmacgap", name: "Slack")
         adapter.fieldMetadata.role = "AXWebArea"
@@ -443,7 +651,7 @@ struct DictationPasteFallbackTests {
         // Polls 1 and 2 still see the web area; the text area is in the tree by poll 3.
         clock.onSleep = { sleeps in if sleeps == 2 { adapter.fieldMetadata.role = "AXTextArea" } }
         let service = makeService(adapter, warmUp: clock.warmUp())
-        let target = try readyTarget(service)
+        let target = try await readyTarget(service)
         #expect(target.strategy == .pasteFallback)
         #expect(target.descriptor.bundleIdentifier == "com.tinyspeck.slackmacgap")
         #expect(clock.sleeps == Array(repeating: DictationAccessibilityWarmUp.standardPollInterval, count: 2),
@@ -460,13 +668,13 @@ struct DictationPasteFallbackTests {
 
     @Test("When the app never exposes a field, the wait stays bounded, Start falls back to Copy and AXManualAccessibility is turned off again",
           arguments: [WarmUpBound.standard, .clippedAtDeadline, .stalledClock, .zeroInterval, .zeroTimeout])
-    func warmUpWithoutFieldIsBounded(_ bound: WarmUpBound) throws {
+    func warmUpWithoutFieldIsBounded(_ bound: WarmUpBound) async throws {
         let adapter = PasteFallbackTestAdapter()
         adapter.fieldMetadata.role = "AXWebArea"
         let clock = WarmUpTestClock()
         clock.stalls = bound.clockStalls
         let service = makeService(adapter, warmUp: clock.warmUp(pollInterval: bound.pollInterval, timeout: bound.timeout))
-        let capture = service.captureForStart(contextSettings: .init(mode: .nearbyText), pasteIntoOtherApps: true)
+        let capture = await service.captureForStart(contextSettings: .init(mode: .nearbyText), pasteIntoOtherApps: true)
         let failure = try #require(captureFailure(capture.target))
         #expect(failure == .unsupportedField)
         #expect(!failure.blocksRecording, "Recording continues with Copy.")
@@ -483,7 +691,7 @@ struct DictationPasteFallbackTests {
 
     @Test("A secure field or terminal input that appears during the wait ends it at once and is refused",
           arguments: [ManualAccessibilityRetry.secureField, .terminalInput])
-    func refusedFieldDuringWarmUpEndsWait(_ retry: ManualAccessibilityRetry) throws {
+    func refusedFieldDuringWarmUpEndsWait(_ retry: ManualAccessibilityRetry) async throws {
         let adapter = PasteFallbackTestAdapter()
         adapter.fieldMetadata.role = "AXWebArea"
         let clock = WarmUpTestClock()
@@ -496,7 +704,7 @@ struct DictationPasteFallbackTests {
             case .noField, .unsupportedField: Issue.record("Only a refused field ends the wait early.")
             }
         }
-        let failure = try #require(captureFailure(makeService(adapter, warmUp: clock.warmUp())
+        let failure = try #require(captureFailure(await makeService(adapter, warmUp: clock.warmUp())
             .captureTarget(pasteIntoOtherApps: true)))
         #expect(failure == retry.expectedFailure)
         #expect(failure.blocksRecording == (retry == .secureField), "A secure field still blocks recording.")
@@ -510,7 +718,7 @@ struct DictationPasteFallbackTests {
 
     @Test("Switching apps during the wait ends it with Target changed and turns AXManualAccessibility off in the app it was turned on in",
           arguments: [WarmUpFrontmostChange.application, .process])
-    func frontmostChangeDuringWarmUpEndsWait(_ change: WarmUpFrontmostChange) throws {
+    func frontmostChangeDuringWarmUpEndsWait(_ change: WarmUpFrontmostChange) async throws {
         let adapter = PasteFallbackTestAdapter()
         adapter.fieldMetadata.role = "AXWebArea"
         let clock = WarmUpTestClock()
@@ -523,7 +731,7 @@ struct DictationPasteFallbackTests {
             case .process: adapter.app.processIdentifier = 78
             }
         }
-        let failure = try #require(captureFailure(makeService(adapter, warmUp: clock.warmUp())
+        let failure = try #require(captureFailure(await makeService(adapter, warmUp: clock.warmUp())
             .captureTarget(pasteIntoOtherApps: true)))
         #expect(failure == .targetChanged)
         #expect(!failure.blocksRecording)
@@ -534,7 +742,7 @@ struct DictationPasteFallbackTests {
         #expect(adapter.selectionReads == 0)
     }
 
-    @Test("Start finishes the wait before it presents anything or begins the microphone, then pastes and turns the mode off")
+    @Test("Start holds capture and the HUD while Accessibility warms, then pastes and turns the mode off")
     func coordinatorWaitsBeforeRecording() async {
         let adapter = PasteFallbackTestAdapter()
         adapter.app = DictationDeliveryApplication(processIdentifier: 77, bundleIdentifier: "com.tinyspeck.slackmacgap", name: "Slack")
@@ -549,9 +757,10 @@ struct DictationPasteFallbackTests {
             if sleeps == 2 { adapter.fieldMetadata.role = "AXTextArea" }
         }
         coordinator.toggle()
-        #expect(duringWait.count == 2)
-        #expect(duringWait.allSatisfy { $0.state == .idle && !$0.hud && $0.begins == 0 })
+        #expect(coordinator.state == .starting)
         await coordinator.waitUntilSettled()
+        #expect(duringWait.count == 2)
+        #expect(duringWait.allSatisfy { $0.state == .starting && !$0.hud && $0.begins == 0 })
         #expect(coordinator.state == .recording)
         #expect(coordinator.destinationLabel == "Paste into Slack")
         #expect(backend.begins == 1)
@@ -573,7 +782,7 @@ struct DictationPasteFallbackTests {
     func changedDestinationIsNeverPasted(_ mutation: PasteFallbackMutation) async throws {
         let adapter = PasteFallbackTestAdapter()
         let service = makeService(adapter)
-        let target = try readyTarget(service)
+        let target = try await readyTarget(service)
         switch mutation {
         case .application: adapter.app.bundleIdentifier = "com.apple.Safari"
         case .process: adapter.app.processIdentifier += 1
@@ -598,7 +807,7 @@ struct DictationPasteFallbackTests {
         let adapter = PasteFallbackTestAdapter()
         adapter.onPrepare = { adapter.selection = NSRange(location: 1, length: 0) }
         let service = makeService(adapter)
-        let receipt = await service.deliver("Hallo", to: try readyTarget(service), deliveryID: UUID())
+        let receipt = await service.deliver("Hallo", to: try await readyTarget(service), deliveryID: UUID())
         #expect(receipt.outcome == .targetChanged)
         #expect(adapter.fallbackPreparations == 1)
         #expect(adapter.performCount == 0)
@@ -611,7 +820,7 @@ struct DictationPasteFallbackTests {
         let adapter = PasteFallbackTestAdapter()
         adapter.selection = nil
         let service = makeService(adapter)
-        let target = try readyTarget(service)
+        let target = try await readyTarget(service)
         adapter.selection = NSRange(location: 3, length: 0)
         #expect(await service.deliver("Hallo", to: target, deliveryID: UUID()).outcome == .pasted)
         #expect(adapter.performCount == 1)
@@ -621,7 +830,7 @@ struct DictationPasteFallbackTests {
     func deliveryIsAtMostOnce() async throws {
         let adapter = PasteFallbackTestAdapter()
         let service = makeService(adapter)
-        let target = try readyTarget(service)
+        let target = try await readyTarget(service)
         let id = UUID()
         let first = await service.deliver("Hallo", to: target, deliveryID: id)
         let replay = await service.deliver("different text", to: target, deliveryID: id)
@@ -638,7 +847,7 @@ struct DictationPasteFallbackTests {
         adapter.readsOnPerform = false
         let service = makeService(adapter, timing: DictationPasteTiming(evidenceTimeout: .milliseconds(300),
             settleDelay: .milliseconds(5), pollInterval: .milliseconds(5)))
-        let target = try readyTarget(service)
+        let target = try await readyTarget(service)
         let id = UUID()
         let first = Task { @MainActor in await service.deliver("Hallo", to: target, deliveryID: id) }
         for _ in 0..<10_000 where adapter.performCount == 0 { await Task.yield() }
@@ -651,13 +860,40 @@ struct DictationPasteFallbackTests {
         #expect(adapter.performCount == 1)
     }
 
-    @Test("Read evidence reports Pasted and restores the clipboard after the settle delay")
-    func readEvidenceIsPasted() async throws {
+    @Test("Focus lost while backing up the clipboard prevents the queued paste")
+    func focusChangeWhilePreparingPaste() async throws {
         let adapter = PasteFallbackTestAdapter()
         let service = makeService(adapter)
-        let receipt = await service.deliver("Hallo", to: try readyTarget(service), deliveryID: UUID())
+        let target = try await grantedTarget(service, adapter)
+        let (entered, signalEntered) = AsyncStream<Void>.makeStream()
+        let (resume, signalResume) = AsyncStream<Void>.makeStream()
+        adapter.beforeFallbackPreparation = {
+            signalEntered.yield(())
+            for await _ in resume { break }
+        }
+        let id = UUID()
+        let delivery = Task { await service.deliver("dictated", to: target, deliveryID: id) }
+        var preparation = entered.makeAsyncIterator()
+        _ = await preparation.next()
+        #expect(await service.deliver("dictated", to: target, deliveryID: id).outcome == .failed)
+        #expect(adapter.manualAccessibilityWrites == [true])
+        adapter.field = PasteFallbackField()
+        signalResume.yield(())
+        signalResume.finish()
+        #expect(await delivery.value.outcome == .targetChanged)
+        #expect(adapter.performCount == 0)
+        #expect(adapter.pasteOperation?.restoreCount == 1)
+        #expect(adapter.manualAccessibilityWrites == [true, false])
+    }
+
+    @Test("Materialized text and the expected caret report Pasted and restore the clipboard")
+    func expectedCaretIsPasted() async throws {
+        let adapter = PasteFallbackTestAdapter()
+        let service = makeService(adapter)
+        let receipt = await service.deliver("Hallo", to: try await readyTarget(service), deliveryID: UUID())
         #expect(receipt.outcome == .pasted)
         #expect(receipt.message == "Pasted into Notes.")
+        await service.waitForClipboardRestoration()
         #expect(adapter.performCount == 1)
         #expect(adapter.pasteOperation?.restoreCount == 1)
         #expect(adapter.pasteOperation?.leaveCount == 0)
@@ -670,7 +906,7 @@ struct DictationPasteFallbackTests {
         let adapter = PasteFallbackTestAdapter()
         adapter.readsOnPerform = false
         let service = makeService(adapter)
-        let receipt = await service.deliver("Hallo", to: try readyTarget(service), deliveryID: UUID())
+        let receipt = await service.deliver("Hallo", to: try await readyTarget(service), deliveryID: UUID())
         #expect(receipt.outcome == .uncertain)
         #expect(receipt.message == "Paste was sent to Notes but could not be confirmed. " +
                 "The result is on the clipboard. Check Notes before pasting again. " +
@@ -686,7 +922,7 @@ struct DictationPasteFallbackTests {
         adapter.readsOnPerform = false
         adapter.leaveResult = false
         let service = makeService(adapter)
-        let receipt = await service.deliver("Hallo", to: try readyTarget(service), deliveryID: UUID())
+        let receipt = await service.deliver("Hallo", to: try await readyTarget(service), deliveryID: UUID())
         #expect(receipt.outcome == .uncertain)
         #expect(receipt.message == "Paste was sent to Notes but could not be confirmed. " +
                 "Check Notes before pasting again; the result is ready to copy.")
@@ -700,7 +936,7 @@ struct DictationPasteFallbackTests {
         adapter.readsOnPerform = false
         let service = makeService(adapter, timing: DictationPasteTiming(evidenceTimeout: .seconds(30),
             settleDelay: .milliseconds(5), pollInterval: .milliseconds(5)))
-        let target = try readyTarget(service)
+        let target = try await readyTarget(service)
         let started = ContinuousClock.now
         let delivery = Task { @MainActor in await service.deliver("Hallo", to: target, deliveryID: UUID()) }
         for _ in 0..<10_000 where adapter.performCount == 0 { await Task.yield() }
@@ -725,7 +961,7 @@ struct DictationPasteFallbackTests {
         // Runs at the end of staging, on the delivery task: the clipboard is staged, no event is posted yet.
         adapter.onPrepare = { withUnsafeCurrentTask { $0?.cancel() } }
         let service = makeService(adapter)
-        let target = try readyTarget(service)
+        let target = try await readyTarget(service)
         let receipt = await Task { @MainActor in await service.deliver("Hallo", to: target, deliveryID: UUID()) }.value
         #expect(receipt.outcome == .failed)
         #expect(receipt.message == "Insertion was cancelled before any text was sent.")
@@ -744,7 +980,7 @@ struct DictationPasteFallbackTests {
         let adapter = PasteFallbackTestAdapter()
         if preparationFails { adapter.prepareThrows = true } else { adapter.performSucceeds = false }
         let service = makeService(adapter)
-        let receipt = await service.deliver("Hallo", to: try readyTarget(service), deliveryID: UUID())
+        let receipt = await service.deliver("Hallo", to: try await readyTarget(service), deliveryID: UUID())
         #expect(receipt.outcome == .failed)
         #expect(adapter.performCount == 0)
         if !preparationFails {
@@ -757,12 +993,12 @@ struct DictationPasteFallbackTests {
     func genericGuardsStillApply() async throws {
         let adapter = PasteFallbackTestAdapter()
         let service = makeService(adapter)
-        #expect(await service.deliver("", to: try readyTarget(service), deliveryID: UUID()).outcome == .failed)
-        let untrusted = try readyTarget(service)
+        #expect(await service.deliver("", to: try await readyTarget(service), deliveryID: UUID()).outcome == .failed)
+        let untrusted = try await readyTarget(service)
         adapter.isTrusted = false
         #expect(await service.deliver("Hallo", to: untrusted, deliveryID: UUID()).outcome == .failed)
         adapter.isTrusted = true
-        let cancelledTarget = try readyTarget(service)
+        let cancelledTarget = try await readyTarget(service)
         let task = Task { @MainActor in await service.deliver("Hallo", to: cancelledTarget, deliveryID: UUID()) }
         task.cancel()
         #expect(await task.value.outcome == .failed)
@@ -774,7 +1010,7 @@ struct DictationPasteFallbackTests {
     func pastedTargetsAreNotObserved() async throws {
         let adapter = PasteFallbackTestAdapter()
         let service = makeService(adapter)
-        let target = try readyTarget(service)
+        let target = try await readyTarget(service)
         let id = UUID()
         #expect(await service.deliver("Hallo", to: target, deliveryID: id).outcome == .pasted)
         let armed = service.startCorrectionObservation(to: target, deliveredText: "Hallo", deliveryID: id,
@@ -786,7 +1022,7 @@ struct DictationPasteFallbackTests {
 
     // MARK: Real clipboard lease
 
-    @Test("Reading .string in-process asks the lazy provider; marker checks and pre-arm reads are not evidence")
+    @Test("Reading .string in-process materializes the text; ownership checks read only the eager marker")
     func lazyLeaseProviderIsCalledInProcess() throws {
         let pasteboard = PrivatePasteboard()
         defer { pasteboard.release() }
@@ -795,38 +1031,39 @@ struct DictationPasteFallbackTests {
                                                          providesTextLazily: true))
         #expect(pasteboard.board.types?.contains(.string) == true)
         #expect(lease.isOwned)
-        lease.armReadEvidence()
-        #expect(lease.isOwned)
-        #expect(!lease.stagedTextWasRead, "Ownership checks read only the eager marker.")
+        #expect(!lease.stagedTextWasMaterialized)
         #expect(pasteboard.board.string(forType: .string) == "Hallo 👋 München")
-        #expect(lease.stagedTextWasRead, "An in-process read must reach the lazy provider.")
+        #expect(lease.stagedTextWasMaterialized)
         lease.restoreIfOwned()
         pasteboard.expectOriginal()
     }
 
-    @Test("A read before arming never counts as paste evidence")
-    func preArmReadIsNotEvidence() throws {
+    @Test("A destination can paste text that a clipboard reader materialized before the shortcut")
+    func destinationPastesPreviouslyMaterializedText() async throws {
         let pasteboard = PrivatePasteboard()
         defer { pasteboard.release() }
         pasteboard.writeOriginal()
-        let lease = try #require(DictationClipboardLease(text: "dictation", pasteboard: pasteboard.board,
-                                                         providesTextLazily: true))
-        #expect(pasteboard.board.string(forType: .string) == "dictation")
-        lease.armReadEvidence()
-        #expect(!lease.stagedTextWasRead)
-        lease.restoreIfOwned()
+        let adapter = PasteFallbackTestAdapter()
+        adapter.leasePasteboard = pasteboard.board
+        let text = "Grüße 👋"
+        adapter.onPrepare = { #expect(pasteboard.board.string(forType: .string) == text) }
+        let service = makeService(adapter)
+        let receipt = await service.deliver(text, to: try await readyTarget(service), deliveryID: UUID())
+        #expect(receipt.outcome == .pasted)
+        #expect(adapter.leaseOperation?.pastedText == text)
+        await service.waitForClipboardRestoration()
+        #expect(adapter.performCount == 1)
         pasteboard.expectOriginal()
     }
 
-    @Test("An eagerly staged lease, as used by TextEdit, never reports read evidence")
-    func eagerLeaseHasNoEvidence() throws {
+    @Test("An eagerly staged TextEdit lease has no lazy materialization callback")
+    func eagerLeaseHasNoMaterializationCallback() throws {
         let pasteboard = PrivatePasteboard()
         defer { pasteboard.release() }
         pasteboard.writeOriginal()
         let lease = try #require(DictationClipboardLease(text: "eager", pasteboard: pasteboard.board))
-        lease.armReadEvidence()
         #expect(pasteboard.board.string(forType: .string) == "eager")
-        #expect(!lease.stagedTextWasRead)
+        #expect(!lease.stagedTextWasMaterialized)
         lease.restoreIfOwned()
         pasteboard.expectOriginal()
     }
@@ -852,7 +1089,7 @@ struct DictationPasteFallbackTests {
         pasteboard.expectOriginal()
     }
 
-    @Test("End to end: a destination read reports Pasted and restores every original representation")
+    @Test("A destination that applies the paste reports Pasted and restores every original representation")
     func realLeaseReadIsPastedAndRestored() async throws {
         let pasteboard = PrivatePasteboard()
         defer { pasteboard.release() }
@@ -861,9 +1098,10 @@ struct DictationPasteFallbackTests {
         adapter.leasePasteboard = pasteboard.board
         let service = makeService(adapter)
         let text = "Bitte verschiebe das Meeting auf morgen. 👋"
-        let receipt = await service.deliver(text, to: try readyTarget(service), deliveryID: UUID())
+        let receipt = await service.deliver(text, to: try await readyTarget(service), deliveryID: UUID())
         #expect(receipt.outcome == .pasted)
         #expect(adapter.leaseOperation?.pastedText == text)
+        await service.waitForClipboardRestoration()
         pasteboard.expectOriginal()
     }
 
@@ -877,7 +1115,7 @@ struct DictationPasteFallbackTests {
         adapter.readsOnPerform = false
         let service = makeService(adapter)
         let text = "Bitte verschiebe das Meeting auf morgen. 👋"
-        let receipt = await service.deliver(text, to: try readyTarget(service), deliveryID: UUID())
+        let receipt = await service.deliver(text, to: try await readyTarget(service), deliveryID: UUID())
         #expect(receipt.outcome == .uncertain)
         #expect(receipt.message.contains("The result is on the clipboard."))
         weak var handedOffLease: DictationClipboardLease?
@@ -887,7 +1125,7 @@ struct DictationPasteFallbackTests {
             #expect(operation.performCount == 1)
             #expect(operation.lease.isOwned, "The handed-off copy still carries the lease marker.")
             pasteboard.expectStagedResult(text)
-            #expect(!operation.stagedTextWasRead, "The handed-off copy is eager, so reading it never reaches the provider.")
+            #expect(!operation.stagedTextWasMaterialized, "Reading the handed-off copy never reaches the provider.")
         }
         // Releasing the lease must not restore the original clipboard behind a late paste.
         adapter.leaseOperation = nil
@@ -908,12 +1146,153 @@ struct DictationPasteFallbackTests {
             board.setString("copied by the user meanwhile", forType: .string)
         }
         let service = makeService(adapter)
-        let receipt = await service.deliver("Hallo", to: try readyTarget(service), deliveryID: UUID())
+        let receipt = await service.deliver("Hallo", to: try await readyTarget(service), deliveryID: UUID())
         #expect(receipt.outcome == .uncertain)
         #expect(receipt.message.hasSuffix("the result is ready to copy."))
         adapter.leaseOperation = nil
         #expect(pasteboard.board.string(forType: .string) == "copied by the user meanwhile")
         #expect(pasteboard.board.data(forType: PrivatePasteboard.customType) == nil)
+    }
+
+    @Test("Two confirmed pastes return before restoration and preserve the original clipboard")
+    func consecutiveConfirmedPastesDeferRestoration() async throws {
+        let board = PrivatePasteboard()
+        defer { board.release() }
+        board.writeOriginal()
+        let adapter = PasteFallbackTestAdapter()
+        adapter.leasePasteboard = board.board
+        let service = makeService(adapter, timing: .standard)
+        var insertedAt: ContinuousClock.Instant?
+        adapter.onLeasePerform = { _ in insertedAt = .now }
+        let target = try await readyTarget(service)
+        let start = ContinuousClock.now
+        let first = await service.deliver("first", to: target, deliveryID: UUID())
+        let ready = ContinuousClock.now
+        #expect(first.outcome == .pasted)
+        let visible = try #require(insertedAt)
+        print("PRIVATE_PASTE insertion_ms", start.duration(to: visible) / .milliseconds(1),
+              "receipt_ms", start.duration(to: ready) / .milliseconds(1))
+        board.expectStagedResult("first")
+        let second = await service.deliver("second", to: try await readyTarget(service), deliveryID: UUID())
+        #expect(second.outcome == .pasted)
+        board.expectStagedResult(try #require(adapter.preparedTexts.last))
+        await service.waitForClipboardRestoration()
+        board.expectOriginal()
+        #expect(adapter.preparedTexts.count == 2 && adapter.snapshotReads == 0)
+    }
+
+    @Test("An exclusion added during the previous clipboard lease prevents staging the next paste")
+    func exclusionsAfterClipboardJoin() async throws {
+        let adapter = PasteFallbackTestAdapter()
+        let service = makeService(adapter, timing: .standard)
+        #expect(await service.deliver("first", to: try await readyTarget(service), deliveryID: UUID()).outcome == .pasted)
+        let first = try #require(adapter.pasteOperation)
+        let target = try await readyTarget(service)
+        let receipt = await service.deliver("second", to: target, deliveryID: UUID(), currentExclusions: {
+            first.restoreCount == 0 ? .empty : DictationUserExclusions(applications: [adapter.app.bundleIdentifier])
+        })
+        #expect(receipt.outcome == .failed)
+        #expect(adapter.fallbackPreparations == 1)
+    }
+
+    @Test("An app excluded during clipboard staging receives no paste event")
+    func exclusionsAfterClipboardStaging() async throws {
+        let adapter = PasteFallbackTestAdapter()
+        let service = makeService(adapter)
+        var exclusions = DictationUserExclusions.empty
+        adapter.onPrepare = { exclusions = DictationUserExclusions(applications: [adapter.app.bundleIdentifier]) }
+        let receipt = await service.deliver("protected", to: try await readyTarget(service),
+            deliveryID: UUID(), currentExclusions: { exclusions })
+        #expect(receipt.outcome == .failed)
+        #expect(adapter.performCount == 0)
+        #expect(adapter.pasteOperation?.restoreCount == 1)
+    }
+
+    @Test("A copy made while restoration items are rebuilt survives the final ownership check")
+    func copyDuringClipboardRestorationSurvives() throws {
+        let board = PrivatePasteboard()
+        defer { board.release() }
+        board.writeOriginal()
+        let lease = try #require(DictationClipboardLease(text: "result", pasteboard: board.board))
+        lease.beforeRestoreCommitForTesting = {
+            board.board.clearContents()
+            board.board.setString("new copy", forType: .string)
+        }
+        lease.restoreIfOwned()
+        #expect(board.board.string(forType: .string) == "new copy")
+    }
+
+    @Test("A copy made after confirmation survives delayed restoration")
+    func copyAfterConfirmedPasteSurvives() async throws {
+        let board = PrivatePasteboard()
+        defer { board.release() }
+        board.writeOriginal()
+        let adapter = PasteFallbackTestAdapter()
+        adapter.leasePasteboard = board.board
+        let service = makeService(adapter, timing: .standard)
+        #expect(await service.deliver("hello", to: try await readyTarget(service), deliveryID: UUID()).outcome == .pasted)
+        board.expectStagedResult("hello")
+        board.board.clearContents()
+        board.board.setString("new copy", forType: .string)
+        await service.waitForClipboardRestoration()
+        #expect(board.board.string(forType: .string) == "new copy")
+    }
+
+    @Test("An early clipboard reader cannot confirm a paste before a slow destination reads it")
+    func earlyClipboardReadLeavesTextForSlowDestination() async throws {
+        let pasteboard = PrivatePasteboard()
+        defer { pasteboard.release() }
+        pasteboard.writeOriginal()
+        let adapter = PasteFallbackTestAdapter()
+        adapter.leasePasteboard = pasteboard.board
+        adapter.readsOnPerform = false
+        var earlyRead: String?
+        adapter.onLeasePerform = { earlyRead = $0.string(forType: .string) }
+        let service = makeService(adapter)
+        let text = "Grüße aus München. 👋"
+        let receipt = await service.deliver(text, to: try await readyTarget(service), deliveryID: UUID())
+        #expect(earlyRead == text)
+        #expect(receipt.outcome == .uncertain)
+        #expect(receipt.message.contains("The result is on the clipboard."))
+        #expect(!service.canUndoLastInsertion)
+        #expect(adapter.performCount == 1)
+        adapter.leaseOperation = nil
+
+        // The destination reads only after Keystorm's confirmation window has closed.
+        #expect(pasteboard.board.string(forType: .string) == text)
+    }
+
+    @Test("An early reader leaves time for a slow destination to paste and move its caret before restoration")
+    func slowDestinationConfirmsAfterEarlyClipboardRead() async throws {
+        let pasteboard = PrivatePasteboard()
+        defer { pasteboard.release() }
+        pasteboard.writeOriginal()
+        let adapter = PasteFallbackTestAdapter()
+        adapter.leasePasteboard = pasteboard.board
+        adapter.selection = NSRange(location: 5, length: 8)
+        adapter.readsOnPerform = false
+        let text = "Grüße aus München. 👋"
+        var destination: Task<String?, Never>?
+        adapter.onLeasePerform = { [weak adapter] board in
+            #expect(board.string(forType: .string) == text)
+            destination = Task { @MainActor in
+                // The old implementation restored after the 5 ms settle delay, before the destination read.
+                try? await Task.sleep(for: .milliseconds(80))
+                let result = board.string(forType: .string)
+                if let result { adapter?.applyPaste(result) }
+                return result
+            }
+        }
+        let service = makeService(adapter, timing: DictationPasteTiming(evidenceTimeout: .seconds(2),
+            settleDelay: .milliseconds(5), pollInterval: .milliseconds(5)))
+        let receipt = await service.deliver(text, to: try await readyTarget(service), deliveryID: UUID())
+        #expect(await destination?.value == text)
+        await service.waitForClipboardRestoration()
+        #expect(receipt.outcome == .pasted)
+        #expect(service.canUndoLastInsertion)
+        #expect(adapter.performCount == 1)
+        #expect(adapter.snapshotReads == 0)
+        pasteboard.expectOriginal()
     }
 
     @Test("Handing off a lazy lease writes the same text eagerly with its hints and disarms every restoration")
@@ -924,13 +1303,12 @@ struct DictationPasteFallbackTests {
         do {
             let lease = try #require(DictationClipboardLease(text: "Grüße 👋", pasteboard: pasteboard.board,
                                                              providesTextLazily: true))
-            lease.armReadEvidence()
             let stagedChangeCount = pasteboard.board.changeCount
             #expect(lease.leaveStagedTextOnPasteboard())
             #expect(pasteboard.board.changeCount != stagedChangeCount, "The lazy item is replaced by a new eager one.")
             #expect(lease.isOwned)
             pasteboard.expectStagedResult("Grüße 👋")
-            #expect(!lease.stagedTextWasRead)
+            #expect(!lease.stagedTextWasMaterialized)
             lease.restoreIfOwned()
             pasteboard.expectStagedResult("Grüße 👋")
             #expect(lease.leaveStagedTextOnPasteboard(), "A repeated hand-off reports the same ownership.")
@@ -990,9 +1368,10 @@ struct DictationPasteFallbackTests {
         adapter.leasePasteboard = pasteboard.board
         adapter.leaseAccessBehavior = .alwaysDeny
         let service = makeService(adapter)
-        let receipt = await service.deliver("Hallo", to: try readyTarget(service), deliveryID: UUID())
+        let receipt = await service.deliver("Hallo", to: try await readyTarget(service), deliveryID: UUID())
         #expect(receipt.outcome == .failed)
-        #expect(receipt.message == "The clipboard could not be prepared safely. Nothing was pasted; copy the result instead.")
+        #expect(receipt.message.contains("your clipboard was left as it is"))
+        #expect(receipt.clipboardMustBeKept == true)
         #expect(adapter.fallbackPreparations == 1)
         #expect(adapter.performCount == 0)
         pasteboard.expectOriginal()
@@ -1043,8 +1422,9 @@ struct DictationPasteFallbackTests {
             board.setString("copied by the user meanwhile", forType: .string)
         }
         let service = makeService(adapter)
-        let receipt = await service.deliver("Hallo", to: try readyTarget(service), deliveryID: UUID())
-        #expect(receipt.outcome == .pasted)
+        let receipt = await service.deliver("Hallo", to: try await readyTarget(service), deliveryID: UUID())
+        #expect(receipt.outcome == .uncertain)
+        #expect(!service.canUndoLastInsertion)
         #expect(pasteboard.board.string(forType: .string) == "copied by the user meanwhile")
         #expect(pasteboard.board.data(forType: PrivatePasteboard.customType) == nil)
     }
@@ -1060,7 +1440,9 @@ struct DictationPasteFallbackTests {
         await coordinator.waitUntilSettled()
         #expect(coordinator.state == .recording)
         #expect(coordinator.destinationLabel == "Paste into Notes")
-        #expect(coordinator.message == "Recording locally. Finish to paste into Notes.")
+        let destination = try #require(coordinator.recordingDestination)
+        #expect(String(localized: destination) == "Dictating to Notes")
+        #expect(coordinator.message == "Choose Finish to paste into Notes.")
         coordinator.toggle()
         await coordinator.waitUntilSettled()
         #expect(coordinator.state == .ready)
@@ -1072,11 +1454,99 @@ struct DictationPasteFallbackTests {
         #expect(backend.deliveries.last?.targetLabel == "Notes")
     }
 
+    @Test("The coordinator can start another recording while a confirmed clipboard lease settles")
+    func readyDuringClipboardSettlement() async throws {
+        let board = PrivatePasteboard()
+        defer { board.release() }
+        board.writeOriginal()
+        let adapter = PasteFallbackTestAdapter()
+        adapter.leasePasteboard = board.board
+        var insertion: ContinuousClock.Instant?
+        adapter.onLeasePerform = { _ in insertion = .now }
+        let backend = PasteFallbackRecordingBackend()
+        let service = makeService(adapter, timing: .standard)
+        let coordinator = DictationCoordinator(backend: backend, delivery: service)
+        coordinator.pasteboard = board.board
+        coordinator.toggle()
+        await coordinator.waitUntilSettled()
+        try #require(coordinator.state == .recording)
+        let finish = ContinuousClock.now
+        coordinator.finish()
+        await coordinator.waitUntilSettled()
+        let ready = ContinuousClock.now
+        try #require(coordinator.state == .ready)
+        let inserted = try #require(insertion)
+        let milliseconds = [
+            "receiverInsertion": finish.duration(to: inserted) / .milliseconds(1),
+            "coordinatorReady": finish.duration(to: ready) / .milliseconds(1)
+        ]
+        let timing = try JSONEncoder().encode(milliseconds)
+        Attachment.record(timing, named: "private-paste-milliseconds.json")
+        print("PRIVATE_COORDINATOR", String(decoding: timing, as: UTF8.self))
+        #expect(backend.deliveries.map(\.state) == [.pending, .pasted])
+        board.expectStagedResult(try #require(adapter.preparedTexts.last))
+        coordinator.toggle()
+        await coordinator.waitUntilSettled()
+        #expect(coordinator.state == .recording)
+        await service.waitForClipboardRestoration()
+        board.expectOriginal()
+        coordinator.cancelForShutdown()
+    }
+
+    @Test func `A paste that fails for another reason keeps Copy when not inserted`() async throws {
+        let adapter = PasteFallbackTestAdapter()
+        adapter.prepareThrows = true
+        let service = makeService(adapter)
+        let receipt = await service.deliver("Hallo", to: try await readyTarget(service), deliveryID: UUID())
+        #expect(receipt.outcome == .failed)
+        #expect(receipt.clipboardMustBeKept == nil)
+        #expect(!receipt.message.contains("clipboard was left"))
+    }
+
+    @Test func `A dictation that starts where the last one ended gets a space, one that moved does not`() async throws {
+        let adapter = PasteFallbackTestAdapter()
+        adapter.readsOnPerform = true
+        let service = makeService(adapter)
+        #expect(await service.deliver("First one.", to: try await readyTarget(service), deliveryID: UUID()).outcome == .pasted)
+        // Same field, caret still where the paste left it.
+        #expect(await service.deliver("Second one.", to: try await readyTarget(service), deliveryID: UUID()).outcome == .pasted)
+        // The user moved the caret: Keystorm cannot know what is before it, so it adds nothing.
+        adapter.selection = NSRange(location: 2, length: 0)
+        #expect(await service.deliver("Third.", to: try await readyTarget(service), deliveryID: UUID()).outcome == .pasted)
+        #expect(adapter.preparedTexts == ["First one.", " Second one.", "Third."])
+    }
+
+    @Test func `A clipboard that could not be set aside is never overwritten by Copy when not inserted`() async throws {
+        let adapter = PasteFallbackTestAdapter()
+        let backend = PasteFallbackRecordingBackend()
+        let coordinator = DictationCoordinator(backend: backend, delivery: makeService(adapter))
+        #expect(coordinator.preferences.copyWhenNotInserted)
+        let pasteboard = PrivatePasteboard()
+        defer { pasteboard.release() }
+        pasteboard.writeOriginal()
+        coordinator.pasteboard = pasteboard.board
+        // The backup is refused, as for a clipboard Keystorm may not read.
+        adapter.leasePasteboard = pasteboard.board
+        adapter.leaseAccessBehavior = .alwaysDeny
+        coordinator.toggle()
+        await coordinator.waitUntilSettled()
+        #expect(coordinator.state == .recording)
+        coordinator.toggle()
+        await coordinator.waitUntilSettled()
+        #expect(coordinator.state == .ready)
+        #expect(adapter.performCount == 0)
+        pasteboard.expectOriginal()
+        #expect(!backend.deliveries.map(\.state).contains(.copied))
+        #expect(coordinator.message.contains("your clipboard was left as it is"))
+    }
+
     @Test("The coordinator keeps Copy wording when the setting is off")
     func coordinatorHonorsSettingOff() async throws {
         let adapter = PasteFallbackTestAdapter()
         let preferences = DictationPreferences()
         preferences.pasteIntoOtherApps = false
+        // Only the paste setting is under test; Copy when not inserted is covered in DictationCoordinatorTests.
+        preferences.copyWhenNotInserted = false
         let backend = PasteFallbackRecordingBackend()
         let coordinator = DictationCoordinator(backend: backend, delivery: makeService(adapter), preferences: preferences)
         coordinator.toggle()
@@ -1091,13 +1561,17 @@ struct DictationPasteFallbackTests {
         #expect(backend.deliveries.isEmpty)
     }
 
-    @Test("The coordinator records in an embedded terminal with Copy wording and never pastes")
+    @Test("The coordinator records in an embedded terminal with Copy wording, never pastes, and copies the result")
     func coordinatorKeepsEmbeddedTerminalCopyOnly() async {
         let adapter = PasteFallbackTestAdapter()
         adapter.app = DictationDeliveryApplication(processIdentifier: 77, bundleIdentifier: "com.microsoft.VSCode", name: "Code")
         adapter.fieldMetadata.isTerminalInput = true
         let backend = PasteFallbackRecordingBackend()
         let coordinator = DictationCoordinator(backend: backend, delivery: makeService(adapter))
+        let pasteboard = PrivatePasteboard()
+        defer { pasteboard.release() }
+        pasteboard.writeOriginal()
+        coordinator.pasteboard = pasteboard.board
         coordinator.toggle()
         await coordinator.waitUntilSettled()
         #expect(coordinator.state == .recording)
@@ -1109,7 +1583,10 @@ struct DictationPasteFallbackTests {
         #expect(adapter.fallbackPreparations == 0)
         #expect(adapter.performCount == 0)
         #expect(adapter.snapshotReads == 0)
-        #expect(backend.deliveries.isEmpty)
+        // Nothing was pasted, so the finished text is copied for a manual paste into the terminal.
+        #expect(backend.deliveries.map(\.state) == [.copied])
+        #expect(pasteboard.board.string(forType: .string) == backend.revision.text)
+        #expect(coordinator.message == "Copied. Press ⌘V to paste.")
     }
 
     @Test("Paste into other apps defaults on, persists explicitly, and restores from the store")
@@ -1150,8 +1627,8 @@ struct DictationPasteFallbackTests {
                                  pasteTiming: timing, accessibilityWarmUp: warmUp ?? WarmUpTestClock().warmUp())
     }
 
-    private func readyTarget(_ service: DictationDeliveryService) throws -> DictationCapturedTarget {
-        guard case .ready(let target) = service.captureTarget(pasteIntoOtherApps: true) else {
+    private func readyTarget(_ service: DictationDeliveryService) async throws -> DictationCapturedTarget {
+        guard case .ready(let target) = await service.captureTarget(pasteIntoOtherApps: true) else {
             throw PasteFallbackTestError.unexpectedCaptureFailure
         }
         return target
@@ -1159,10 +1636,10 @@ struct DictationPasteFallbackTests {
 
     /// Like a Chromium or Electron app: the field is exposed only while AXManualAccessibility is on.
     private func grantedTarget(_ service: DictationDeliveryService,
-                               _ adapter: PasteFallbackTestAdapter) throws -> DictationCapturedTarget {
+                               _ adapter: PasteFallbackTestAdapter) async throws -> DictationCapturedTarget {
         adapter.fieldMetadata.role = "AXWebArea"
         adapter.onManualAccessibilityWrite = { enabled in adapter.fieldMetadata.role = enabled ? "AXTextArea" : "AXWebArea" }
-        return try readyTarget(service)
+        return try await readyTarget(service)
     }
 
     private func captureFailure(_ result: DictationCaptureResult) -> DictationCaptureFailure? {
@@ -1308,6 +1785,14 @@ private final class PasteFallbackTestAdapter: DictationDeliveryAdapter {
         isEnabled: true, isProtected: false, selectedTextIsSettable: false, valueIsSettable: true)
     var selection: NSRange? = NSRange(location: 5, length: 0)
     var focusThrows = false
+    var composer: PasteFallbackField?
+    var focusRequests = 0
+    func requestCodexComposerFocus(in application: DictationDeliveryApplication, thread: any DictationDeliveryField,
+                                   websites: [String]) async -> (any DictationDeliveryField)? {
+        focusRequests += 1
+        #expect(application == app && thread === field)
+        return composer
+    }
     var prepareThrows = false
     var performSucceeds = true
     var readsOnPerform = true
@@ -1329,6 +1814,8 @@ private final class PasteFallbackTestAdapter: DictationDeliveryAdapter {
     var metadataReads = 0
     var snapshotReads = 0
     var selectionReads = 0
+    /// Every text staged for a paste, in order.
+    var preparedTexts: [String] = []
     var permissionRequests = 0
     var manualAccessibilityReads = 0
     /// Every AXManualAccessibility write, in order, including rejected ones.
@@ -1338,6 +1825,7 @@ private final class PasteFallbackTestAdapter: DictationDeliveryAdapter {
     var textWrites = 0
     var qualifiedPastePreparations = 0
     var fallbackPreparations = 0
+    var beforeFallbackPreparation: (@MainActor () async -> Void)?
     var pasteOperation: PasteFallbackTestOperation?
     var leaseOperation: LeaseBackedPasteOperation?
     var performCount: Int { (pasteOperation?.performCount ?? 0) + (leaseOperation?.performCount ?? 0) }
@@ -1383,26 +1871,34 @@ private final class PasteFallbackTestAdapter: DictationDeliveryAdapter {
         selectionReads += 1
         return selection
     }
-    func prepareFallbackPaste(_ text: String, processIdentifier: Int32) throws -> any DictationPasteOperation {
+    func prepareFallbackPaste(_ text: String, processIdentifier: Int32) async throws -> any DictationPasteOperation {
         fallbackPreparations += 1
+        preparedTexts.append(text)
         #expect(processIdentifier == app.processIdentifier)
         if prepareThrows { throw PasteFallbackTestError.unsupported }
+        await beforeFallbackPreparation?()
         defer { onPrepare?() }
+        let onReceive: () -> Void = { [weak self] in self?.applyPaste(text) }
         if let leasePasteboard {
             // Mirrors the native adapter: a lease that cannot back up the clipboard is a preparation failure.
             guard let lease = DictationClipboardLease(text: text, pasteboard: leasePasteboard, providesTextLazily: true,
                                                       accessBehavior: leaseAccessBehavior) else {
-                throw PasteFallbackTestError.unsupported
+                throw DictationClipboardUnavailableError()
             }
             let operation = LeaseBackedPasteOperation(lease: lease, pasteboard: leasePasteboard,
-                destinationReads: readsOnPerform, onPerform: onLeasePerform)
+                destinationReads: readsOnPerform, onPerform: onLeasePerform, onReceive: onReceive)
             leaseOperation = operation
             return operation
         }
         let operation = PasteFallbackTestOperation(succeeds: performSucceeds, readsOnPerform: readsOnPerform,
-                                                   leaveResult: leaveResult)
+                                                   leaveResult: leaveResult, onReceive: onReceive)
         pasteOperation = operation
         return operation
+    }
+
+    func applyPaste(_ text: String) {
+        guard let selection else { return }
+        self.selection = NSRange(location: selection.location + text.utf16.count, length: 0)
     }
 }
 
@@ -1411,21 +1907,27 @@ private final class PasteFallbackTestOperation: DictationPasteOperation {
     let succeeds: Bool
     let readsOnPerform: Bool
     let leaveResult: Bool
+    let onReceive: () -> Void
     var performCount = 0
     var restoreCount = 0
     var leaveCount = 0
-    private(set) var stagedTextWasRead = false
+    private(set) var stagedTextWasMaterialized = false
+    var ownsStagedText: Bool { leaveResult }
 
-    init(succeeds: Bool, readsOnPerform: Bool, leaveResult: Bool) {
+    init(succeeds: Bool, readsOnPerform: Bool, leaveResult: Bool, onReceive: @escaping () -> Void) {
         self.succeeds = succeeds
         self.readsOnPerform = readsOnPerform
         self.leaveResult = leaveResult
+        self.onReceive = onReceive
     }
 
     func perform() -> Bool {
         guard succeeds, performCount == 0 else { return false }
         performCount += 1
-        if readsOnPerform { stagedTextWasRead = true }
+        if readsOnPerform {
+            stagedTextWasMaterialized = true
+            onReceive()
+        }
         return true
     }
 
@@ -1444,29 +1946,34 @@ private final class LeaseBackedPasteOperation: DictationPasteOperation {
     let pasteboard: NSPasteboard
     let destinationReads: Bool
     let onPerform: ((NSPasteboard) -> Void)?
+    let onReceive: () -> Void
     private(set) var performCount = 0
     private(set) var pastedText: String?
 
     init(lease: DictationClipboardLease, pasteboard: NSPasteboard, destinationReads: Bool,
-         onPerform: ((NSPasteboard) -> Void)?) {
+         onPerform: ((NSPasteboard) -> Void)?, onReceive: @escaping () -> Void) {
         self.lease = lease
         self.pasteboard = pasteboard
         self.destinationReads = destinationReads
         self.onPerform = onPerform
+        self.onReceive = onReceive
     }
 
     func perform() -> Bool {
         guard performCount == 0, lease.isOwned else { return false }
         performCount += 1
-        lease.armReadEvidence()
-        if destinationReads { pastedText = pasteboard.string(forType: .string) }
+        if destinationReads {
+            pastedText = pasteboard.string(forType: .string)
+            if pastedText != nil { onReceive() }
+        }
         onPerform?(pasteboard)
         return true
     }
 
     func restoreIfOwned() { lease.restoreIfOwned() }
     func leaveStagedTextOnPasteboard() -> Bool { lease.leaveStagedTextOnPasteboard() }
-    var stagedTextWasRead: Bool { lease.stagedTextWasRead }
+    var stagedTextWasMaterialized: Bool { lease.stagedTextWasMaterialized }
+    var ownsStagedText: Bool { lease.isOwned }
 }
 
 @MainActor

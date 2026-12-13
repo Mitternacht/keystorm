@@ -69,7 +69,7 @@ struct ExclusionPreferencesTests {
 
     @Test("Built-in password managers are never added to, or removable from, the user's list",
           arguments: DictationDeliveryService.passwordManagerBundleIdentifiers.sorted())
-    func builtInsAreNotUserEntries(_ identifier: String) {
+    func builtInsAreNotUserEntries(_ identifier: String) async {
         let preferences = DictationPreferences()
         preferences.blockApplication(bundleIdentifier: identifier, name: "Vault")
         #expect(preferences.blockedApplications.isEmpty)
@@ -78,7 +78,7 @@ struct ExclusionPreferencesTests {
         // Still refused by the service itself, whatever the user's list says.
         let adapter = DeliverySafetyAdapter(.pasteFallback)
         adapter.app.bundleIdentifier = identifier
-        #expect(deliverySafetyFailure(DeliverySafetyAdapter.service(adapter)
+        #expect(deliverySafetyFailure(await DeliverySafetyAdapter.service(adapter)
             .captureTarget(pasteIntoOtherApps: true, exclusions: preferences.userExclusions)) == .excludedApplication)
     }
 
