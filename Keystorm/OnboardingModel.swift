@@ -9,7 +9,7 @@ enum OnboardingStep: Int, CaseIterable, Identifiable {
 
     var title: LocalizedStringResource {
         switch self {
-        case .models: "Local models"
+        case .models: "Models"
         case .microphone: "Microphone"
         case .accessibility: "Accessibility"
         case .shortcuts: "Shortcuts"

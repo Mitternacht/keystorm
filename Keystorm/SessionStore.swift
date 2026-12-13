@@ -663,8 +663,19 @@ actor SessionStore {
 
     /// Finished dictation sessions whose newest take is older than `cutoff`. A session that is capturing,
     /// paused, captured or processing is never listed.
-    func finishedDictationSessionIDs(newestBefore cutoff: Date, readyOnly: Bool = false, limit: Int = 200) throws -> [UUID] {
-        try catalog.withHistory { try $0.finishedSessionIDs(newestBefore: cutoff, readyOnly: readyOnly, limit: limit) }
+    func finishedDictationSessionIDs(newestBefore cutoff: Date, readyOnly: Bool = false, limit: Int = 200,
+                                     offset: Int = 0) throws -> [UUID] {
+        try catalog.withHistory {
+            try $0.finishedSessionIDs(newestBefore: cutoff, readyOnly: readyOnly, limit: limit, offset: offset)
+        }
+    }
+
+    /// Frees what an interrupted deletion left in the holding folder. Nothing reads it; this only returns space.
+    func emptyPendingDeletions() {
+        let graveyard = root.appendingPathComponent(".pending-deletion", isDirectory: true)
+        for leftover in (try? FileManager.default.contentsOfDirectory(at: graveyard, includingPropertiesForKeys: nil)) ?? [] {
+            try? FileManager.default.removeItem(at: leftover)
+        }
     }
 
     /// Permanently removes one session: its folder with audio and checkpoint, its catalog payload, capture
@@ -705,13 +716,14 @@ actor SessionStore {
             .appendingPathComponent(id.uuidString, isDirectory: true)
             .appendingPathComponent("Audio", isDirectory: true)
         try requireContained(directory)
-        guard FileManager.default.fileExists(atPath: directory.path), let entry = try currentEntry(id) else { return nil }
+        guard FileManager.default.fileExists(atPath: directory.path) else { return nil }
+        // Audio already discarded is the common case in a long history; it costs no session read.
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        guard !files.isEmpty, let entry = try currentEntry(id) else { return nil }
         var session = entry.session
         guard session.status != .recording, !session.segments.isEmpty,
               let recordings = session.dictation?.recordings, !recordings.isEmpty,
               recordings.allSatisfy({ $0.state == .ready }) else { return nil }
-        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-        guard !files.isEmpty else { return nil }
         for file in files {
             try requireContained(file)
             try FileManager.default.removeItem(at: file)

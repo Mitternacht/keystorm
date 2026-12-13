@@ -5,6 +5,7 @@ import ServiceManagement
 struct ShortcutSettingsView: View {
     @Bindable var manager: ShortcutManager
     @State private var capturingAction: ShortcutAction?
+    @AppStorage(DeveloperBriefsPreference.storageKey) private var developerBriefs = false
 
     var body: some View {
         Form {
@@ -23,19 +24,25 @@ struct ShortcutSettingsView: View {
                 }
             }
             Section {
-                Picker("Developer brief recording shortcut", selection: Binding(
-                    get: { manager.recordingBehavior },
-                    set: { manager.setRecordingBehavior($0) }
-                )) {
-                    ForEach(RecordingBehavior.allCases) { value in Text(value.title).tag(value) }
-                }
-                ForEach(ShortcutAction.allCases) { action in
+                ForEach(ShortcutAction.dictationActions) { action in
                     ShortcutSettingsRow(manager: manager, action: action, capturingAction: $capturingAction)
                 }
-            } header: { Text("Global shortcuts") } footer: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Shortcuts work even when the Keystorm window is closed. Key combinations don’t need special permission. Using a single key like Fn requires Accessibility access.")
-                    Text("The developer brief shortcut has its own hold setting. You can assign a separate shortcut to pause and resume dictation.")
+            } header: { Text("Shortcuts") } footer: {
+                Text("Shortcuts work even when the Keystorm window is closed. Key combinations don’t need special permission. Using a single key like Fn requires Accessibility access.")
+            }
+            if developerBriefs {
+                Section {
+                    Picker("Recording shortcut behavior", selection: Binding(
+                        get: { manager.recordingBehavior },
+                        set: { manager.setRecordingBehavior($0) }
+                    )) {
+                        ForEach(RecordingBehavior.allCases) { value in Text(value.title).tag(value) }
+                    }
+                    ForEach(ShortcutAction.developerBriefActions) { action in
+                        ShortcutSettingsRow(manager: manager, action: action, capturingAction: $capturingAction)
+                    }
+                } header: { Text("Developer briefs") } footer: {
+                    Text("These shortcuts only work while Developer briefs is on in Settings › Advanced.")
                 }
             }
             Section {
@@ -52,7 +59,6 @@ struct ShortcutSettingsView: View {
                     Text("If the Globe key also triggers a system action, open Keyboard in System Settings and set “Press 🌐 to” to “Do Nothing”.")
                 }
             }
-            LaunchAtLoginControl()
         }
         .formStyle(.grouped)
         .onChange(of: capturingAction) { _, action in manager.suspendForShortcutCapture(action != nil) }
@@ -68,29 +74,26 @@ struct ShortcutSettingsView: View {
     }
 }
 
-private struct LaunchAtLoginControl: View {
+/// The login-item switch. A row for a Form section; the section around it is the caller's.
+struct LaunchAtLoginControl: View {
     @State private var enabled = false
     @State private var requiresApproval = false
     @State private var busy = false
     @State private var error: String?
 
     var body: some View {
-        Section {
-            Toggle("Launch Keystorm at login", isOn: Binding(
-                get: { enabled },
-                set: { requested in Task { await setEnabled(requested) } }
-            ))
-            .disabled(busy)
-            if requiresApproval {
-                StatusMessage(.warning, Text("Allow Keystorm in System Settings → General → Login Items."))
-                Button("Open Login Items settings") { SMAppService.openSystemSettingsLoginItems() }
-            }
-            if let error { StatusMessage(.error, Text(error)) }
-            Button("Refresh login status") { refresh() }.disabled(busy)
-        } header: { Text("Startup") } footer: {
-            Text("Your shortcuts work as soon as you sign in. Recording starts only when you ask.")
-        }
+        Toggle("Open Keystorm at login", isOn: Binding(
+            get: { enabled },
+            set: { requested in Task { await setEnabled(requested) } }
+        ))
+        .disabled(busy)
         .task { refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
+        if requiresApproval {
+            StatusMessage(.warning, Text("Allow Keystorm in System Settings → General → Login Items."))
+            Button("Open Login Items Settings…") { SMAppService.openSystemSettingsLoginItems() }
+        }
+        if let error { StatusMessage(.error, Text(error)) }
     }
 
     private func refresh() {
@@ -324,39 +327,33 @@ private struct StatusMessage: View {
     }
 }
 
-struct ReadbackSettingsView: View {
+/// Read-back for developer brief sections. Rows for a Form; shown in Settings › Advanced while briefs are on.
+struct ReadbackSettingsSections: View {
     @Bindable var readback: BriefReadback
     var body: some View {
-        Form {
-            Section {
-                Picker("Installed English voice", selection: Binding(
-                    get: { readback.voiceIdentifier ?? "" },
-                    set: { readback.setVoiceIdentifier($0) }
-                )) {
-                    if readback.voiceIdentifier == nil { Text("Choose a voice").tag("") }
-                    ForEach(readback.availableVoices) { voice in
-                        Text("\(voice.name) — \(voice.language)").tag(voice.id)
-                    }
+        Section {
+            Picker("Voice", selection: Binding(
+                get: { readback.voiceIdentifier ?? "" },
+                set: { readback.setVoiceIdentifier($0) }
+            )) {
+                if readback.voiceIdentifier == nil { Text("Choose a voice").tag("") }
+                ForEach(readback.availableVoices) { voice in
+                    Text("\(voice.name) — \(voice.language)").tag(voice.id)
                 }
-                if let selected = readback.voiceIdentifier, !readback.availableVoices.contains(where: { $0.id == selected }) {
-                    StatusMessage(.warning, Text("The saved voice is unavailable. Choose another installed voice."))
-                }
-                HStack {
-                    Text("Speech rate")
-                    Slider(value: $readback.rate, in: 0.3...0.65, step: 0.025)
-                    Text(readback.rate, format: .number.precision(.fractionLength(2))).monospacedDigit()
-                }
-            } header: { Text("Section read-back") } footer: {
-                Text("Rate changes apply to the next utterance. Read-back stops before recording and whenever its source section changes.")
             }
-            Section {
-                Button("Refresh installed voices") { readback.refreshVoices() }
-                if let error = readback.error { StatusMessage(.error, Text(error)) }
-            } header: { Text("Local voices") } footer: {
-                Text("Keystorm uses installed Apple English voices exposed by macOS. It does not request voice downloads or use a cloud speech service.")
+            if let selected = readback.voiceIdentifier, !readback.availableVoices.contains(where: { $0.id == selected }) {
+                StatusMessage(.warning, Text("The saved voice is unavailable. Choose another installed voice."))
             }
+            HStack {
+                Text("Speed")
+                Slider(value: $readback.rate, in: 0.3...0.65, step: 0.025)
+                Text(readback.rate, format: .number.precision(.fractionLength(2))).monospacedDigit()
+            }
+            Button("Refresh Voices") { readback.refreshVoices() }
+            if let error = readback.error { StatusMessage(.error, Text(error)) }
+        } header: { Text("Brief read-back") } footer: {
+            Text("Reads a brief section aloud with an English voice installed on your Mac. Nothing is sent online.")
         }
-        .formStyle(.grouped)
         .task { readback.refreshVoices() }
     }
 }

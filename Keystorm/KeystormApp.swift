@@ -130,7 +130,9 @@ struct KeystormApp: App {
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
         Settings {
-            if !Self.isHostedUnitTest { KeystormSettings(model: workspace, interactions: interactions) }
+            if !Self.isHostedUnitTest {
+                KeystormSettings(model: workspace, interactions: interactions, presentation: bootstrap.presentation)
+            }
         }
         MenuBarExtra(isInserted: .constant(!Self.isHostedUnitTest)) {
             if !Self.isHostedUnitTest { KeystormMenuBarMenu(bootstrap: bootstrap) }

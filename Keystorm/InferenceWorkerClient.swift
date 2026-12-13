@@ -103,6 +103,16 @@ actor InferenceWorkerClient {
         return try await metadata.install(model, progress: progress)
     }
 
+    /// The worker is ended first, so no process still maps the files being removed.
+    func uninstall(_ model: ModelDescriptor) async throws {
+        installsInProgress += 1
+        defer { installsInProgress -= 1 }
+        await shutdown()
+        try await metadata.uninstall(model)
+    }
+
+    func removeAbandonedStaging() async { await metadata.removeAbandonedStaging() }
+
     func prepareSpeech(model: ModelDescriptor) async throws {
         _ = try await configuration(for: model)
         await transition(to: .speech)

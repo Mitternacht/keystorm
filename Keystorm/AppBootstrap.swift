@@ -139,10 +139,13 @@ final class AppBootstrap {
     }
 
     private func run() async {
+        DictationStoragePolicy.migrateLegacySetting()
         interactions.configure(workspace: workspace, showWorkspace: { [router] in router.showWorkspace() })
         observeMenuStatus()
         await workspace.initialize()
         isReady = true
+        // The storage settings apply at every launch, whether or not a window ever opens.
+        await workspace.applyStoragePolicy()
     }
 
     /// Re-arms after each change, like the HUD observation. The icon follows the coordinator without a timer.

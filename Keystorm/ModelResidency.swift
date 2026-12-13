@@ -23,8 +23,8 @@ nonisolated enum ModelResidencyPolicy: String, Codable, CaseIterable, Identifiab
     var title: LocalizedStringResource {
         switch self {
         case .always: "Always"
-        case .fifteenMinutes: "15 minutes"
-        case .untilIdle: "Until idle (30 seconds)"
+        case .fifteenMinutes: "For 15 minutes"
+        case .untilIdle: "Only while dictating"
         }
     }
 

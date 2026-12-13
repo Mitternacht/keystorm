@@ -89,6 +89,8 @@ final class WorkspaceModel {
     @ObservationIgnored private var foregroundDictationTakes: Set<UUID> = []
     private(set) var installedModelIDs: Set<String> = []
     private(set) var installProgress: [String: Double] = [:]
+    /// The folder that holds every dictation, model and learned word. Nil until the workspace initialized.
+    private(set) var dataDirectory: URL?
     var selectedSpeechModelID = ModelCatalog.primarySpeech.id
     var detail: DetailLevel = .standard
     private(set) var memoryMeasurements: [String: UInt64] = [:]
@@ -325,6 +327,10 @@ final class WorkspaceModel {
             let models = modelDirectoryOverride ?? base.appendingPathComponent("Models", isDirectory: true)
             try FileManager.default.createDirectory(at: models, withIntermediateDirectories: true)
             let localInference = InferenceWorkerClient(modelDirectory: models)
+            // Nothing can be installing yet; an interrupted download or removal only wastes space.
+            await localInference.removeAbandonedStaging()
+            await localStore.emptyPendingDeletions()
+            dataDirectory = base
             dictionary = try await localStore.loadDictionary()
             do {
                 let learning = try LearningRepository(url: base.appendingPathComponent("Learning/dictionary-v1.json"))
@@ -2339,6 +2345,21 @@ final class WorkspaceModel {
         }
     }
 
+    /// Removes a model from this Mac. Dictation needs the speech model; Clean, Email, Translate and
+    /// summaries need the text model. Either can be installed again later.
+    func removeModel(_ model: ModelDescriptor) async {
+        guard let inference else { return }
+        guard !isRecording, !isCaptureTransitioning, foregroundDictationTakes.isEmpty, installProgress[model.id] == nil else {
+            error = String(localized: "Finish the current dictation before removing a model.")
+            return
+        }
+        await performWork("Removing \(model.displayName)") {
+            try await inference.uninstall(model)
+            self.installedModelIDs.remove(model.id)
+            self.installProgress.removeValue(forKey: model.id)
+        }
+    }
+
     func importTranscript(text: String) async {
         guard let id = selectedSessionID, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         await cancelProcessing()
@@ -2748,16 +2769,17 @@ final class WorkspaceModel {
         return total
     }
 
-    /// Applies the retention setting. Older finished dictations are deleted, or with Don't keep audio
-    /// only their audio is. It does nothing while capturing or finishing, and skips anything in use.
+    /// Applies both storage settings. Finished dictations older than the history setting are deleted; with
+    /// audio set to delete after transcription, the audio of the remaining finished dictations goes too. It
+    /// does nothing while capturing or finishing, and skips anything in use.
     @discardableResult
-    func applyDictationRetention(_ retention: DictationRetention, now: Date = Date()) async -> DictationDeletionResult {
+    func applyStoragePolicy(_ policy: DictationStoragePolicy = .load(), now: Date = Date()) async -> DictationDeletionResult {
         var total = DictationDeletionResult()
-        guard let store, !terminating, retention != .forever, !isDeletingDictationHistory,
+        guard let store, !terminating, policy.removesData, !isDeletingDictationHistory,
               !isRecording, !isCaptureTransitioning, !isEditingRecording, !changingSession,
               foregroundDictationTakes.isEmpty else { return total }
         do {
-            if let cutoff = retention.deletionCutoff(now: now) {
+            if let cutoff = policy.history.deletionCutoff(now: now) {
                 var attempted = Set<UUID>()
                 for _ in 0..<10 {
                     let ids = try await store.finishedDictationSessionIDs(newestBefore: cutoff).filter { !attempted.contains($0) }
@@ -2765,22 +2787,33 @@ final class WorkspaceModel {
                     attempted.formUnion(ids)
                     total.absorb(await deleteDictationSessions(ids))
                 }
-            } else if let cutoff = retention.audioCutoff(now: now) {
-                for id in try await store.finishedDictationSessionIDs(newestBefore: cutoff, readyOnly: true) {
-                    guard !isDictationSessionInUse(id), !dirtyBriefSessionIDs.contains(id) else { total.skippedInUse += 1; continue }
-                    _ = try? await persistenceTail?.value
-                    guard !isDictationSessionInUse(id), !dirtyBriefSessionIDs.contains(id),
-                          !isRecording, !isCaptureTransitioning else { total.skippedInUse += 1; continue }
-                    do {
-                        guard let updated = try await store.discardAudio(sessionID: id) else { continue }
-                        if let index = sessions.firstIndex(where: { $0.id == id }), !dirtyBriefSessionIDs.contains(id) {
-                            sessions[index] = updated
+            }
+            if let cutoff = policy.audio.audioCutoff(now: now) {
+                // Pages stay in place: a dictation whose audio is gone is still listed, so the pass walks
+                // past it instead of reading the same oldest page forever.
+                let pageSize = 200
+                var offset = 0
+                for _ in 0..<100 {
+                    let ids = try await store.finishedDictationSessionIDs(newestBefore: cutoff, readyOnly: true,
+                                                                          limit: pageSize, offset: offset)
+                    for id in ids {
+                        guard !isDictationSessionInUse(id), !dirtyBriefSessionIDs.contains(id) else { total.skippedInUse += 1; continue }
+                        _ = try? await persistenceTail?.value
+                        guard !isDictationSessionInUse(id), !dirtyBriefSessionIDs.contains(id),
+                              !isRecording, !isCaptureTransitioning else { total.skippedInUse += 1; continue }
+                        do {
+                            guard let updated = try await store.discardAudio(sessionID: id) else { continue }
+                            if let index = sessions.firstIndex(where: { $0.id == id }), !dirtyBriefSessionIDs.contains(id) {
+                                sessions[index] = updated
+                            }
+                            total.deleted += 1
+                        } catch {
+                            total.failed += 1
+                            total.firstError = total.firstError ?? error.localizedDescription
                         }
-                        total.deleted += 1
-                    } catch {
-                        total.failed += 1
-                        total.firstError = total.firstError ?? error.localizedDescription
                     }
+                    guard ids.count == pageSize else { break }
+                    offset += pageSize
                 }
             }
         } catch {
@@ -2791,13 +2824,13 @@ final class WorkspaceModel {
         return total
     }
 
-    /// Runs the retention setting shortly after a dictation finishes, so that dictation's own audio stays
+    /// Runs the storage settings shortly after a dictation finishes, so that dictation's own audio stays
     /// available for Retry and playback while the person is still looking at it.
     private func scheduleDictationRetentionPass() {
-        guard DictationRetention.load() != .forever, store != nil, !terminating else { return }
+        guard DictationStoragePolicy.load().removesData, store != nil, !terminating else { return }
         Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .seconds(DictationRetention.audioGraceSeconds + 5)) } catch { return }
-            await self?.applyDictationRetention(DictationRetention.load())
+            await self?.applyStoragePolicy()
         }
     }
 
@@ -3712,7 +3745,7 @@ extension WorkspaceModel: DictationRecordingBackend {
             throw KeystormError.message("Wait for the current recording operation to finish.")
         }
         guard installedModelIDs.contains(ModelCatalog.primarySpeech.id) else {
-            throw KeystormError.message("Install the local multilingual speech model in Local Models before recording.")
+            throw KeystormError.message("Install the speech model before recording: Settings › Models.")
         }
         // Capture starts independently; startCapture joins the previous model phase only
         // before starting inference for this take. Its source session stays pinned meanwhile.
@@ -4129,7 +4162,7 @@ extension WorkspaceModel: DictationRecordingBackend {
         if let context, !context.isFresh() { throw DictationTransformError.staleSource }
         guard !isRecording, !isCaptureTransitioning, !isBusy, !isEditingRecording,
               let inference, installedModelIDs.contains(ModelCatalog.primaryText.id) else {
-            throw KeystormError.message("Install the local text model in Local Models, then wait for current processing to finish.")
+            throw KeystormError.message("Install the writing model in Settings › Models, then wait for current processing to finish.")
         }
         guard source.text.utf8.count <= DictationTransformPolicy.maxSourceUTF8,
               let current = dictationMetadata(handle)?.textRevision, current == source,

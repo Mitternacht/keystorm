@@ -166,6 +166,27 @@ struct LearningRepositoryTests {
         #expect((await reopened.snapshot()).tombstones == [evidence.id])
     }
 
+    @Test func forgetAllRemovesEveryLearnedCorrectionAndKeepsTheSwitches() async throws {
+        let dir = try LearningFixture.directory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("learning.json")
+        let repository = try LearningRepository(url: url, lexicalAssessor: LearningFixture.lexicalAssessor)
+        try await repository.setEnabled(true)
+        let evidence = try LearningFixture.evidence()
+        _ = try await repository.enqueue(evidence)
+        #expect(!(await repository.snapshot()).terms.isEmpty)
+        try await repository.forgetAll()
+        let persisted = String(decoding: try Data(contentsOf: url), as: UTF8.self)
+        #expect(!persisted.contains("swifft"))
+        #expect(!persisted.contains(evidence.sourceSHA256))
+        let reopened = try LearningRepository(url: url, lexicalAssessor: LearningFixture.lexicalAssessor)
+        let snapshot = await reopened.snapshot()
+        #expect(snapshot.terms.isEmpty && snapshot.evidence.isEmpty)
+        #expect(snapshot.isEnabled)
+        #expect(snapshot.tombstones == [evidence.id])
+        #expect(try await !reopened.enqueue(evidence))
+    }
+
     @Test func duplicateEventNeverCountsTwiceAndPendingSurvivesRestart() async throws {
         let dir = try LearningFixture.directory()
         defer { try? FileManager.default.removeItem(at: dir) }

@@ -12,7 +12,7 @@ final class KeystormUITests: XCTestCase {
             .appendingPathComponent("Keystorm-UI-\(UUID().uuidString)", isDirectory: true)
         let app = XCUIApplication()
         app.launchEnvironment["KEYSTORM_UI_TEST_ROOT"] = root.path
-        app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-app.developerBriefs.v1", "YES"]
         defer {
             app.terminate()
             try? FileManager.default.removeItem(at: root)

@@ -24,7 +24,7 @@ extension WorkspaceModel {
             throw KeystormError.message("Finish the current operation before transcribing a file.")
         }
         guard installedModelIDs.contains(ModelCatalog.primarySpeech.id) else {
-            throw KeystormError.message("Install the local multilingual speech model in Local Models first.")
+            throw KeystormError.message("Install the speech model first: Settings › Models.")
         }
         let asset = AVURLAsset(url: url)
         let tracks = try await asset.loadTracks(withMediaType: .audio)

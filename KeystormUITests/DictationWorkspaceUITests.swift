@@ -8,14 +8,14 @@ final class DictationWorkspaceUITests: XCTestCase {
 
     @MainActor
     func testLocalDictationIsTheDefaultWorkspace() throws {
-        let fixture = launchIsolated()
+        let fixture = launchIsolated(developerBriefs: false)
         defer { fixture.app.terminate(); try? FileManager.default.removeItem(at: fixture.root) }
         let app = fixture.app
         XCTAssertTrue(app.buttons["dictation.start"].waitForExistence(timeout: 20))
-        XCTAssertTrue(app.staticTexts["English + Deutsch"].exists)
         XCTAssertTrue(app.staticTexts["Verbatim"].exists)
         XCTAssertTrue(app.staticTexts["History"].exists)
-        XCTAssertTrue(app.buttons["dictation.openLegacy"].exists)
+        // Developer briefs stay hidden until they are turned on in Settings › Advanced.
+        XCTAssertFalse(app.buttons["dictation.openLegacy"].exists)
         XCTAssertFalse(app.buttons["dictation.pause"].exists)
         XCTAssertFalse(app.buttons["dictation.finish"].exists)
         XCTAssertFalse(app.buttons["dictation.copy"].exists)
@@ -58,23 +58,24 @@ final class DictationWorkspaceUITests: XCTestCase {
         start.click()
         let actionable = app.descendants(matching: .any).matching(NSPredicate(format:
             "(label CONTAINS %@ OR value CONTAINS %@) AND (label CONTAINS %@ OR value CONTAINS %@)",
-            "local multilingual speech model", "local multilingual speech model", "Local Models", "Local Models")).firstMatch
+            "speech model", "speech model", "Settings › Models", "Settings › Models")).firstMatch
         XCTAssertTrue(actionable.waitForExistence(timeout: 10))
         XCTAssertTrue(start.wait(for: \.isEnabled, toEqual: true, timeout: 5))
         XCTAssertFalse(app.buttons["dictation.pause"].exists)
         XCTAssertFalse(app.buttons["dictation.finish"].exists)
         XCTAssertFalse(app.buttons["dictation.copy"].exists)
-        XCTAssertTrue(app.buttons["Local models"].exists)
+        XCTAssertTrue(app.buttons["Settings"].exists)
         try assertNoCapture(in: fixture.root)
     }
 
     @MainActor
-    private func launchIsolated() -> (app: XCUIApplication, root: URL) {
+    private func launchIsolated(developerBriefs: Bool = true) -> (app: XCUIApplication, root: URL) {
         let root = URL(fileURLWithPath: "/tmp", isDirectory: true)
             .appendingPathComponent("Keystorm-UI-\(UUID().uuidString)", isDirectory: true)
         let app = XCUIApplication()
         app.launchEnvironment["KEYSTORM_UI_TEST_ROOT"] = root.path
-        app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US",
+                                "-app.developerBriefs.v1", developerBriefs ? "YES" : "NO"]
         app.launch()
         return (app, root)
     }

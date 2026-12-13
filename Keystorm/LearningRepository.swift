@@ -288,6 +288,19 @@ actor LearningRepository {
         try publish(next)
     }
 
+    /// Forgets every learned correction and the text around it. The on/off choices stay as they are; the
+    /// event identities are kept as tombstones so a classification still in flight cannot bring one back.
+    func forgetAll() throws {
+        var next = value
+        let forgotten = Set(next.evidence.map(\.evidence.id)).subtracting(next.tombstones)
+        next.evidence = []
+        next.terms = []
+        next.tombstones = Array((next.tombstones + forgotten.sorted { $0.uuidString < $1.uuidString })
+            .suffix(Self.maxTombstones))
+        Self.recompute(&next)
+        try publish(next)
+    }
+
     func suggestions(appBundleID: String?, maximumTerms: Int = 64, tokenBudget: Int = 512) -> [LearnedTermSuggestion] {
         bounded(eligibleSuggestions(appBundleID: appBundleID), maximumTerms: maximumTerms, tokenBudget: tokenBudget)
     }
@@ -710,6 +723,11 @@ final class LearningDictionaryController {
     func forget(id: UUID) async {
         cancelClassification(for: id)
         do { try await repository.forget(id: id); await refresh(); errorMessage = nil }
+        catch { reportError(error) }
+    }
+    func forgetAll() async {
+        cancelPendingClassification()
+        do { try await repository.forgetAll(); await refresh(); errorMessage = nil }
         catch { reportError(error) }
     }
     func suggestions(appBundleID: String?) async -> [LearnedTermSuggestion] {

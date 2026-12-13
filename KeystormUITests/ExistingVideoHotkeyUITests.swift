@@ -139,7 +139,7 @@ final class ExistingVideoHotkeyUITests: XCTestCase {
             XCTAssertEqual(product.popUpButtons["dictationShortcutMode"].value as? String,
                 "Press to start and finish", "This bounded automated probe uses the launch-only toggle mode.")
             XCTAssertEqual(product.buttons["Start / finish dictation"].value as? String, "⌥⇧⌘D")
-            XCTAssertEqual(product.buttons["Show workspace"].value as? String, "⌥⇧⌘B")
+            XCTAssertEqual(product.buttons["Show Keystorm window"].value as? String, "⌥⇧⌘B")
             XCTAssertEqual(product.buttons["Pause / resume dictation"].value as? String, "⌥⇧⌘P")
             XCTAssertEqual(product.staticTexts.matching(identifier: "Active globally").count, 3,
                 "All three configured default shortcuts must be registered before sending a key.")

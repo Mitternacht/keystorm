@@ -10,7 +10,7 @@ enum ShortcutAction: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .toggleRecording: "Record / pause a take"
         case .recordEdit: "Record an editing instruction"
-        case .showWorkspace: "Show workspace"
+        case .showWorkspace: "Show Keystorm window"
         case .readSection: "Read selected section"
         case .pauseResumeReadback: "Pause / resume read-back"
         case .undoBriefEdit: "Undo last brief edit"
@@ -508,8 +508,11 @@ final class ShortcutManager {
         modifierMonitor.stop(); modifierMonitorStatus = .inactive; gesture.reset()
         dispatchNotBefore = DispatchTime.now().uptimeNanoseconds
         var seen: [GlobalShortcut] = []
+        let briefsEnabled = DeveloperBriefsPreference.isEnabled(in: defaults)
         for action in ShortcutAction.allCases {
-            guard let shortcut = shortcut(for: action) else { registration[action] = .disabled; continue }
+            guard let shortcut = shortcut(for: action), briefsEnabled || !action.isDeveloperBrief else {
+                registration[action] = .disabled; continue
+            }
             do {
                 try shortcut.validate()
                 guard !seen.contains(where: { $0.matches(shortcut) }) else { throw ShortcutError.invalid("Duplicate stored shortcut. Assign a different combination.") }

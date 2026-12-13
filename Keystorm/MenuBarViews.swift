@@ -42,7 +42,6 @@ struct KeystormMenuBarMenu: View {
     }
 
     var body: some View {
-        @Bindable var presentation = bootstrap.presentation
         let state = bootstrap.menuStatus.state
         // The state header repeats the icon's glyph, so the menu opens on what the icon was showing.
         Label {
@@ -80,7 +79,6 @@ struct KeystormMenuBarMenu: View {
             Label("Settings…", systemImage: "gearshape")
         }
         .keyboardShortcut(",")
-        Toggle("Show in Dock", isOn: $presentation.showInDock)
         Divider()
         Button("Quit Keystorm") { NSApp.terminate(nil) }
             .keyboardShortcut("q")
